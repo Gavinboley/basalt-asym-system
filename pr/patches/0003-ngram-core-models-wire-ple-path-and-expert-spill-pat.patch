@@ -1,0 +1,906 @@
+From 52c3c874868cb5754bd445dbab4ff849a4e4d53d Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:16:06 -0600
+Subject: [PATCH 3/4] ngram, core, models: wire --ple-path and
+ --expert-spill-path
+
+---
+ cmake/tests_host.cmake                        |   7 +
+ data/flags.toml                               |   6 +
+ docs/configuration/basalt_config.schema.json  |   2 +
+ docs/configuration/index.md                   |   2 +
+ include/basalt/core/expert_tier.hpp           |  17 +++
+ include/basalt/model/adapter.hpp              |   2 +
+ include/basalt/model/flag_table.inc           |   4 +-
+ .../basalt/models/qwen4exp/kernels/ngram.hpp  |   2 +
+ include/basalt/ngram/ple_reader.hpp           |   4 +-
+ include/basalt/program/options.hpp            |   2 +
+ src/core/expert_tier.cpp                      |   9 +-
+ src/models/deepseek41/model.cpp               |  22 ++-
+ src/models/deepseek41/model.hpp               |   5 +
+ src/models/deepseek41/pack.cpp                |   1 +
+ src/models/deepseek41/pack.hpp                |   1 +
+ src/models/deepseek41/prefill_ffn_stq.cpp     |   9 +-
+ src/models/ernie55/model.cpp                  |   2 +
+ src/models/gemma4/model.cpp                   |   2 +
+ src/models/glm5next/model.cpp                 |   4 +
+ src/models/hy4flash/model.cpp                 |  21 ++-
+ src/models/hy4flash/model.hpp                 |   5 +
+ src/models/hy4flash/pack.cpp                  |   2 +
+ src/models/hy4flash/pack.hpp                  |   1 +
+ src/models/hy4flash/session_ring.cpp          |   4 +-
+ src/models/mistral5/model.cpp                 |   2 +
+ src/models/qwen4exp/kernels/ngram.cpp         |  25 +++-
+ src/models/qwen4exp/load/vision.cpp           |   9 +-
+ src/ngram/ple_reader.cpp                      |   7 +-
+ src/program/cli/arguments.cpp                 |   2 +
+ src/program/cli/flag_help.inc                 |   5 +
+ src/program/generate/adapter.cpp              |   9 ++
+ tests/ngram/ple_sidecar_test.cpp              | 132 ++++++++++++++++++
+ 32 files changed, 307 insertions(+), 20 deletions(-)
+ create mode 100644 tests/ngram/ple_sidecar_test.cpp
+
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 18c637b11..83400d402 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -618,6 +618,13 @@ basalt_embed_manifest(ple_reader_ram_test)
+ basalt_cpu_test(NAME ple_reader_ram_test COMMAND ple_reader_ram_test)
+ set_tests_properties(ple_reader_ram_test PROPERTIES TIMEOUT 60)
+ 
++add_executable(ple_sidecar_test tests/ngram/ple_sidecar_test.cpp src/ngram/ple_reader.cpp src/core/sidecar.cpp)
++target_link_libraries(ple_sidecar_test PRIVATE platform warnings Threads::Threads)
++target_include_directories(ple_sidecar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++basalt_embed_manifest(ple_sidecar_test)
++basalt_cpu_test(NAME ple_sidecar_test COMMAND ple_sidecar_test)
++set_tests_properties(ple_sidecar_test PROPERTIES TIMEOUT 60)
++
+ add_executable(ple_reader_concurrency_test tests/ngram/ple_reader_concurrency_test.cpp src/ngram/ple_reader.cpp)
+ target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Threads::Threads)
+ target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+diff --git a/data/flags.toml b/data/flags.toml
+index b7e37f0e4..81d12a402 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -55,6 +55,9 @@ tokens-file.doc_in = "tokens"
+ ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
+ ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
+ ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
++ple-path.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash"], by_hand = true}
++ple-path.help = "sidecar file holding the n-gram/Engram table on a separate drive\n(BASALTPL header or exact-size raw table)"
++ple-path.doc = {type = "file", default = "model pack", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash. Read the n-gram or Engram table from a validated sidecar file (`BASALTPL` header or exact-size raw table) instead of the model pack, isolating small random 4 KiB reads from large expert reads."}
+ ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp", "deepseek41"]}
+ ple-row-cache.help = "bounded cache of fetched n-gram rows (default {default}; 0 = off)"
+ ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B and DeepSeek V4.1. Bounded cache of fetched n-gram rows with `--ple-io direct`. Row size depends on the pack. The index uses 8 bytes per slot up front; row data is allocated as the cache fills. `--ple-io ram` loads the table instead."}
+@@ -403,6 +406,9 @@ resident-experts.doc = {type = "switch", default = "on with a profile", text = "
+ resident-budget-gib.flag = {value = "N", type = "custom"}
+ resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\nthe page-locked copy can be smaller to leave the RAM floor free."
+ resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
++expert-spill-path.flag = {value = "PATHS", type = "string", models = ["deepseek41", "hy4flash", "mistral5", "ernie55", "glm5next", "gemma4"], by_hand = true}
++expert-spill-path.help = "comma-separated secondary expert-spill sidecars (BASALTXS partial\nextent sidecar, raw experts section copy, or full pack mirror) for\nweighted multi-drive reads"
++expert-spill-path.doc = {type = "comma-separated files", default = "none", text = "DeepSeek, Hy4-flash, Mistral, ERNIE, GLM and Gemma MoE models. Secondary sidecar files (`BASALTXS` partial extent map, raw `experts` section copy, or full pack mirror) on additional NVMe drives. File-backed expert reads dispatch across the primary pack and all covering sidecars via Join-Shortest-Weighted-Queue (JSWQ) using online per-drive bandwidth estimates."}
+ diag-batch-check.flag = {by_hand = true}
+ diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
+ diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"], by_hand = true}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index f4ddb3526..528f714a4 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -148,6 +148,7 @@
+     "tokens": {"type": ["string", "number"], "description": "The prompt as token ids."},
+     "tokens-file": {"type": ["string", "number"], "description": "The prompt as token ids."},
+     "ple-io": {"type": ["string", "number"], "description": "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."},
++    "ple-path": {"type": ["string", "number"], "description": "Qwen4-35B-A3B, DeepSeek and Hy4-flash. Read the n-gram or Engram table from a validated sidecar file (`BASALTPL` header or exact-size raw table) instead of the model pack, isolating small random 4 KiB reads from large expert reads."},
+     "ple-row-cache": {"type": ["string", "number"], "description": "Qwen4-35B-A3B and DeepSeek V4.1. Bounded cache of fetched n-gram rows with `--ple-io direct`. Row size depends on the pack. The index uses 8 bytes per slot up front; row data is allocated as the cache fills. `--ple-io ram` loads the table instead."},
+     "ple-inflight": {"type": ["string", "number"], "description": "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."},
+     "ple-delay-us": {"type": ["string", "number"], "description": "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."},
+@@ -254,6 +255,7 @@
+     "resident-cpu-experts": {"type": "boolean", "description": "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."},
+     "resident-experts": {"type": "boolean", "description": "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."},
+     "resident-budget-gib": {"type": ["string", "number"], "description": "At most N GiB of experts in RAM, hottest first."},
++    "expert-spill-path": {"type": ["string", "number"], "description": "DeepSeek, Hy4-flash, Mistral, ERNIE, GLM and Gemma MoE models. Secondary sidecar files (`BASALTXS` partial extent map, raw `experts` section copy, or full pack mirror) on additional NVMe drives. File-backed expert reads dispatch across the primary pack and all covering sidecars via Join-Shortest-Weighted-Queue (JSWQ) using online per-drive bandwidth estimates."},
+     "diag-batch-check": {"type": "boolean", "description": "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."},
+     "diag-drafter-gpu": {"type": ["string", "number"], "description": "DeepSeek: the card the drafter runs on."},
+     "diag-dump": {"type": ["string", "number"], "description": "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index d5745bbd4..5cf43f062 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -187,6 +187,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
+ | `vram-reserve-mib` | entry or engine | MiB | unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots; 1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5; 1536 on Hy4-flash with one card, 512 a card on a split; 512 MiB on Mistral 5 Nano) | VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
+ | `resident-experts` | entry or engine | switch | on with a profile | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
+ | `resident-budget-gib` | entry or engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
++| `expert-spill-path` | entry or engine | comma-separated files | none | DeepSeek, Hy4-flash, Mistral, ERNIE, GLM and Gemma MoE models. Secondary sidecar files (`BASALTXS` partial extent map, raw `experts` section copy, or full pack mirror) on additional NVMe drives. File-backed expert reads dispatch across the primary pack and all covering sidecars via Join-Shortest-Weighted-Queue (JSWQ) using online per-drive bandwidth estimates. |
+ | `mmap-experts` | entry or engine | switch | off | Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano. Use a file mapping instead of the RAM copy (Mistral 5 keeps VRAM homes pinned and backs off-card experts via mmap). The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
+ | `shared-expert-arena` | entry or engine | file path | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). The first engine fills it. Later engines reuse it while the source file is unchanged. After replacing or modifying the pack, use a new arena file. |
+ | `expert-profile` | entry or engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
+@@ -196,6 +197,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
+ | `vram-elastic` | entry or engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
+ | `vram-segment-mib` | entry or engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |
+ | `ple-io` | entry or engine | `direct`, `ram` | `direct` | Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it. |
++| `ple-path` | entry or engine | file | model pack | Qwen4-35B-A3B, DeepSeek and Hy4-flash. Read the n-gram or Engram table from a validated sidecar file (`BASALTPL` header or exact-size raw table) instead of the model pack, isolating small random 4 KiB reads from large expert reads. |
+ | `ple-row-cache` | entry or engine | rows | 1048576 (`0` = off) | Qwen4-35B-A3B and DeepSeek V4.1. Bounded cache of fetched n-gram rows with `--ple-io direct`. Row size depends on the pack. The index uses 8 bytes per slot up front; row data is allocated as the cache fills. `--ple-io ram` loads the table instead. |
+ | `ple-inflight` | entry or engine | integer, at least 1 | 256 | Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`. |
+ | `expert-cache` | entry or engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
+diff --git a/include/basalt/core/expert_tier.hpp b/include/basalt/core/expert_tier.hpp
+index 5ad5a5865..3aebed37f 100644
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -26,10 +26,13 @@
+ #include "basalt/prefill/peer_share.hpp"
+ #include "basalt/platform/mapped_file.hpp"
+ #include "basalt/core/file_reads.hpp"
++#include "basalt/core/prefetch_budget.hpp"
+ #include "basalt/core/tier_policy.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
++#include <array>
++
+ #include <atomic>
+ #include <cstdint>
+ #include <chrono>
+@@ -69,6 +72,8 @@ struct ExpertTierSpec {
+     std::string path;           ///< the pack
+     int fd = -1;                ///< a descriptor of it
+     FileRange range;            ///< the experts section
++    std::vector<std::string> spill_paths;   ///< --expert-spill-path: secondary expert-spill sidecars
++    std::array<uint8_t, 32> experts_sha256{};   ///< optional SHA-256 of the primary experts section
+     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
+     /// block of layers, dealt by model::PeerHooks.
+     model::GpuCards gpus;
+@@ -489,6 +494,17 @@ public:
+     bool all_on_main() const;
+     /// The experts only the file holds.
+     program::ExpertSpill spill() const;
++    /// Records one observed layer compute shadow (microseconds) for compute-budgeted lookahead sizing.
++    void observe_layer_compute_us(double compute_us) { prefetch_budget_.observe_compute_us(compute_us); }
++    /// Maximum speculative lookahead slabs that fit inside the observed layer compute shadow and idle queue headroom.
++    int prefetch_budget(int max_misses, int idle_slots, double min_confidence = 0.0,
++                        double predicted_confidence = 1.0) const {
++        const uint64_t slab = s_.layers.empty() ? 0 : s_.layers[0].blob_bytes;
++        return prefetch_budget_.budget(reads_.effective_bw_bps(), slab, max_misses, idle_slots, min_confidence,
++                                       predicted_confidence);
++    }
++    /// Number of active backing drives serving file-backed experts (1 = single-pack fast path).
++    size_t spill_drive_count() const { return reads_.drive_count(); }
+     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
+     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
+     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+@@ -753,6 +769,7 @@ private:
+     uint64_t token_ = 0;
+     platform::MappedFile file_;             ///< the experts section
+     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
++    core::PrefetchBudgetTracker prefetch_budget_; ///< self-calibrating compute-shadow lookahead budget
+     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+     FileReads::ReadState read_states_[kMaxK] = {};
+     int read_index_[kMaxK] = {};                 ///< lookup entry -> blob in the current batch (duplicate picks share a blob)
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index e2fd3a7c6..bdf1fce30 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -126,6 +126,8 @@ struct LoadRequest {
+     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
+     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
+     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
++    std::string ple_path;             ///< --ple-path: validated PLE/Engram sidecar file on a separate drive
++    std::vector<std::string> expert_spill_paths;   ///< --expert-spill-path: secondary expert-spill sidecar files
+     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
+     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
+     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index f88ba5cfe..9e6c79e07 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 16257c20deabad88015f991f4a863f2f34d70a7b1fbae4e4370af8e6e01c156f
++// table sha256 707549c6ec139fe5dff85c96d4f49bb83cff1a05b7b1ca373ae69fb5eccf0844
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -63,6 +63,7 @@ BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, ""
+ BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(expert_spill_path, "--expert-spill-path", String, false, false, 0x3d2, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+@@ -103,6 +104,7 @@ BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x
+ BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(ple_path, "--ple-path", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(ple_row_cache, "--ple-row-cache", I64, false, false, 0x3, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(pool_affinity, "--pool-affinity", Choice, true, false, 0x0, 0x0, 0, "auto|p-cores|all", "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", "basalt generate")
+ BASALT_FLAG(pool_workers, "--pool-workers", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
+diff --git a/include/basalt/models/qwen4exp/kernels/ngram.hpp b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+index 9c2f90b92..cf528ea98 100644
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -154,6 +154,8 @@ struct PleIoOptions {
+     /// (see PleReader::set_keepalive).
+     double keepalive_ms = 0;
+     double keepalive_window_s = 60;
++    /// Optional validated sidecar path (`--ple-path`, BASALTPL header or raw exact-size table) on a separate drive.
++    std::string sidecar_path;
+     /// The heads' row ranges, which pick an EXL3 row's bias: the same constants the hash is given. The default is
+     /// the artifact's.
+     PleConsts consts = ple_artifact_consts();
+diff --git a/include/basalt/ngram/ple_reader.hpp b/include/basalt/ngram/ple_reader.hpp
+index a84c86f99..938302ca5 100644
+--- a/include/basalt/ngram/ple_reader.hpp
++++ b/include/basalt/ngram/ple_reader.hpp
+@@ -59,8 +59,10 @@ public:
+     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
+     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
+     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
++    /// `mapped_elsewhere`: true when `path` is the shared model pack (mapped by loaders); false for an isolated sidecar
++    /// file, allowing unbuffered overlapped reads on Windows without page-cache contention.
+     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
+-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
++              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, bool mapped_elsewhere = true);
+     /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
+     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
+     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index fa059091d..b582fabde 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -71,6 +71,8 @@ struct CommonOptions {
+     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
+     /// for the models with an n-gram table
+     std::string ple_io = model::flag_default::ple_io;
++    std::string ple_path;             ///< --ple-path: validated PLE/Engram sidecar file on a separate drive
++    std::string expert_spill_path;    ///< --expert-spill-path: comma-separated secondary expert-spill sidecar files
+     int64_t engram_cache_rows = model::flag_default::ple_row_cache;
+     bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
+     int diag_rows = model::flag_default::diag_rows;
+diff --git a/src/core/expert_tier.cpp b/src/core/expert_tier.cpp
+index 149f81f39..d7a23dc1f 100644
+--- a/src/core/expert_tier.cpp
++++ b/src/core/expert_tier.cpp
+@@ -684,8 +684,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
+         // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
+         // the platform and file system.
+         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
++        const bool has_sha = std::any_of(s_.experts_sha256.begin(), s_.experts_sha256.end(),
++                                         [](uint8_t b) { return b != 0; });
++        if (!reads_.open(s_.path, s_.fd, s_.spill_paths, s_.range.offset, s_.range.bytes,
++                         has_sha ? s_.experts_sha256.data() : nullptr, err,
++                         /*mapped_elsewhere=*/!refill_around_cache))
++            return false;
+         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
++    } else if (!s_.spill_paths.empty()) {
++        basalt::log::info(s_.area.c_str(), "--expert-spill-path unused: every expert fits in VRAM/RAM");
+     }
+     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
+diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
+index 919c83cb5..7592aa81f 100644
+--- a/src/models/deepseek41/model.cpp
++++ b/src/models/deepseek41/model.cpp
+@@ -8,6 +8,7 @@
+ #include "basalt/core/tier_policy.hpp"
+ #include "basalt/core/loader.hpp"
+ #include "basalt/core/on_device.hpp"
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/model/pack_json.hpp"
+ #include "models/deepseek41/model.hpp"
+@@ -167,10 +168,22 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+     if (pack_.engram.present) {
+         engram_ = std::make_unique<ngram::PleReader>();
+         const EngramInfo& e = pack_.engram;
++        std::string engram_path = e.path;
++        uint64_t engram_off = e.file_offset;
++        bool engram_mapped = true;
++        if (!tiers_.ple_path.empty()) {
++            if (!core::resolve_ple_sidecar(tiers_.ple_path, e.rows, e.row_bytes, e.sha256, engram_off, err))
++                return false;
++            engram_path = tiers_.ple_path;
++            engram_mapped = false;
++            basalt::log::info("basalt deepseek41", "engram sidecar: %s (offset %llu)", engram_path.c_str(),
++                              (unsigned long long) engram_off);
++        }
+         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
+         // are a part of the start's one pass
+         if (ple_ram) {
+-            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
++            if (!engram_ram_.open(engram_path, engram_off, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart,
++                                  plan, err) ||
+                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                 return false;
+         } else {
+@@ -181,8 +194,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+                 err = "not enough RAM for --ple-row-cache";
+                 return false;
+             }
+-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
++            if (!engram_->open(engram_path, engram_off, e.rows, 256, cache_rows, err, e.row_bytes, engram_mapped))
++                return false;
+         }
++    } else if (!tiers_.ple_path.empty()) {
++        basalt::log::warn("basalt deepseek41", "--ple-path ignored: this pack has no Engram table");
+     }
+     return true;
+ }
+@@ -250,6 +266,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
+     s.path = pack_.experts_range.path;
+     s.fd = experts_fd();
+     s.range = pack_.experts_range;
++    s.spill_paths = tiers_.expert_spill_paths;
++    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
+     if (cards() == 1) {
+         s.gpus = gpus_;
+     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
+diff --git a/src/models/deepseek41/model.hpp b/src/models/deepseek41/model.hpp
+index ba053b120..f7f69d06a 100644
+--- a/src/models/deepseek41/model.hpp
++++ b/src/models/deepseek41/model.hpp
+@@ -114,6 +114,11 @@ public:
+     /// first, and a row the cache lacks waits for the disk.
+     void warm_token_table() const;
+     ngram::PleReader& engram_reader() const { return *engram_; }
++    const std::vector<std::string>& expert_spill_paths() const { return tiers_.expert_spill_paths; }
++    const uint8_t* experts_sha256() const {
++        const auto* sec = pack_.file.find("experts");
++        return sec != nullptr ? sec->sha256 : nullptr;
++    }
+     int experts_fd() const { return experts_fd_; }
+     const std::string& path() const { return path_; }
+     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
+diff --git a/src/models/deepseek41/pack.cpp b/src/models/deepseek41/pack.cpp
+index 9e2c1554e..197c71172 100644
+--- a/src/models/deepseek41/pack.cpp
++++ b/src/models/deepseek41/pack.cpp
+@@ -320,6 +320,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
+         }
+         e.path = sec->path;
+         e.file_offset = sec->offset;
++        std::memcpy(e.sha256, sec->sha256, sizeof e.sha256);
+         e.rows = rows_j->u64();
+         const uint64_t row_bytes_u = rb_j->u64();
+         const uint64_t row_values_u = rv_j->u64();
+diff --git a/src/models/deepseek41/pack.hpp b/src/models/deepseek41/pack.hpp
+index a632105e4..0b7bffab9 100644
+--- a/src/models/deepseek41/pack.hpp
++++ b/src/models/deepseek41/pack.hpp
+@@ -70,6 +70,7 @@ struct EngramInfo {
+     int row_values = 256;
+     std::vector<int> layers;       ///< model layers with an Engram
+     EngramHashParams hash;
++    uint8_t sha256[32] = {};
+ };
+ 
+ struct Pack {
+diff --git a/src/models/deepseek41/prefill_ffn_stq.cpp b/src/models/deepseek41/prefill_ffn_stq.cpp
+index ebad69beb..b06146cad 100644
+--- a/src/models/deepseek41/prefill_ffn_stq.cpp
++++ b/src/models/deepseek41/prefill_ffn_stq.cpp
+@@ -35,7 +35,10 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
+         primed_[e] = file_request(il, e, reads.size(), reads);
+     }
+     if (reads.empty()) return true;
+-    if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
++    if (!stq_reads_.is_open() &&
++        !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), m_.expert_spill_paths(),
++                         m_.pack().experts_range.offset, m_.pack().experts_range.bytes, m_.experts_sha256(), err))
++        return false;
+     stq_reads_.start(reads);
+     return true;
+ }
+@@ -280,7 +283,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
+             other.swap(ordered);
+         }
+         for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
+-        if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
++        if (!disk.empty() && !stq_reads_.is_open() &&
++            !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), m_.expert_spill_paths(),
++                             m_.pack().experts_range.offset, m_.pack().experts_range.bytes, m_.experts_sha256(), err))
+             return false;
+     }
+     size_t issued = 0, ready = 0, consumed = 0;
+diff --git a/src/models/ernie55/model.cpp b/src/models/ernie55/model.cpp
+index f5ab0291c..6e5faef25 100644
+--- a/src/models/ernie55/model.cpp
++++ b/src/models/ernie55/model.cpp
+@@ -131,6 +131,8 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
+     s.path = path_;
+     s.fd = fd_;
+     s.range = pack_.experts_range;
++    s.spill_paths = flags_.expert_spill_paths;
++    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
+     if (cards() == 1) {
+         s.gpus = gpus_;
+     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
+diff --git a/src/models/gemma4/model.cpp b/src/models/gemma4/model.cpp
+index e6205550a..8ccda54f1 100644
+--- a/src/models/gemma4/model.cpp
++++ b/src/models/gemma4/model.cpp
+@@ -202,6 +202,8 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
+     s.path = req.paths.front();
+     s.fd = fd_;
+     s.range = pack_.experts_range;
++    s.spill_paths = req.expert_spill_paths;
++    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
+     s.gpus = req.gpus;
+     s.diag_tier_ram = req.diag_tier_ram;
+     s.diag_tier_vram = req.diag_tier_vram;
+diff --git a/src/models/glm5next/model.cpp b/src/models/glm5next/model.cpp
+index eb976c36c..da469803a 100644
+--- a/src/models/glm5next/model.cpp
++++ b/src/models/glm5next/model.cpp
+@@ -335,6 +335,8 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
+     s.path = path_;
+     s.fd = read_fd_;
+     s.range = pack_.experts_range;
++    s.spill_paths = req_.expert_spill_paths;
++    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
+     s.gpus = req_.gpus;
+     s.diag_tier_ram = req_.diag_tier_ram;
+     s.diag_tier_vram = req_.diag_tier_vram;
+@@ -437,6 +439,8 @@ core::ExpertTierSpec GlmModel::draft_spec() const {
+     s.layers.assign(1, {e.gu_type, e.d_type, e.offset, e.blob_bytes,
+                         dl < (int) g.clamp_exp.size() ? g.clamp_exp[(size_t) dl] : 0.f});
+     s.range = pack_.mtp_experts_range;
++    s.spill_paths.clear();
++    s.experts_sha256.fill(0);
+     // The card room it asks for is deliberately small. A draft is one row, its picks are `n_used` experts of a block
+     // the model's own 45 layers compete with for the card, and the RAM tier reads the rest of them anyway: the room
+     // the drafter leaves is room the model's tier keeps for the tokens that have to be computed either way.
+diff --git a/src/models/hy4flash/model.cpp b/src/models/hy4flash/model.cpp
+index bc8f64341..e4d1cabb9 100644
+--- a/src/models/hy4flash/model.cpp
++++ b/src/models/hy4flash/model.cpp
+@@ -9,6 +9,7 @@
+ #include "basalt/ggml/ggml.h"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/loader.hpp"
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/kernels/window_gemm.hpp"
+ #include "basalt/log.hpp"
+@@ -146,6 +147,8 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
+     s.path = path_;
+     s.fd = fd_;
+     s.range = pack_.experts_range;
++    s.spill_paths = flags_.expert_spill_paths;
++    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
+     if (cards() == 1) {
+         s.gpus = gpus_;
+     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
+@@ -502,13 +505,27 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
+     if (pack_.engram.present) {
+         engram_ = std::make_unique<ngram::PleReader>();
+         const EngramInfo& e = pack_.engram;
++        std::string engram_path = path;
++        uint64_t engram_off = e.file_offset;
++        bool engram_mapped = true;
++        if (!req.ple_path.empty()) {
++            if (!core::resolve_ple_sidecar(req.ple_path, e.rows, e.row_bytes, e.sha256, engram_off, err))
++                return {model::Status::Error, "hy4flash: " + err};
++            engram_path = req.ple_path;
++            engram_mapped = false;
++            basalt::log::info("basalt hy4flash", "engram sidecar: %s (offset %llu)", engram_path.c_str(),
++                              (unsigned long long) engram_off);
++        }
+         if (req.ple_io == "ram") {
+-            if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
++            if (!engram_ram_.open(engram_path, engram_off, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart,
++                                  reads, err) ||
+                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                 return {model::Status::Error, "hy4flash: " + err};
+-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
++        } else if (!engram_->open(engram_path, engram_off, e.rows, 256, 1 << 20, err, e.row_bytes, engram_mapped)) {
+             return {model::Status::Error, "hy4flash: " + err};
+         }
++    } else if (!req.ple_path.empty()) {
++        basalt::log::warn("basalt hy4flash", "--ple-path ignored: this pack has no Engram table");
+     }
+     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
+     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
+diff --git a/src/models/hy4flash/model.hpp b/src/models/hy4flash/model.hpp
+index 6ea697034..c109e280e 100644
+--- a/src/models/hy4flash/model.hpp
++++ b/src/models/hy4flash/model.hpp
+@@ -77,6 +77,11 @@ public:
+     /// One token-embedding row, dequantised into `out` (n_embd floats).
+     bool embedding_row(int32_t token, float* out) const;
+     ngram::PleReader& engram_reader() const { return *engram_; }
++    const std::vector<std::string>& expert_spill_paths() const { return flags_.expert_spill_paths; }
++    const uint8_t* experts_sha256() const {
++        const auto* sec = pack_.file.find("experts");
++        return sec != nullptr ? sec->sha256 : nullptr;
++    }
+     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
+     /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
+     core::ExpertTierSpec tier_spec(int card = 0) const;
+diff --git a/src/models/hy4flash/pack.cpp b/src/models/hy4flash/pack.cpp
+index 1c1cc17a7..865170a37 100644
+--- a/src/models/hy4flash/pack.cpp
++++ b/src/models/hy4flash/pack.cpp
+@@ -4,6 +4,7 @@
+ #include "basalt/model/pack_json.hpp"
+ 
+ #include <cstdlib>
++#include <cstring>
+ #include <sstream>
+ 
+ namespace basalt::models::hy4flash {
+@@ -171,6 +172,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
+         }
+         e.present = true;
+         e.file_offset = sec->offset;
++        std::memcpy(e.sha256, sec->sha256, sizeof e.sha256);
+         e.rows = rj->u64();
+         const uint64_t rb = rbj->u64(), rv = rvj->u64();
+         e.row_bytes = (uint32_t) rb;
+diff --git a/src/models/hy4flash/pack.hpp b/src/models/hy4flash/pack.hpp
+index c38c4a5a3..68d28252c 100644
+--- a/src/models/hy4flash/pack.hpp
++++ b/src/models/hy4flash/pack.hpp
+@@ -54,6 +54,7 @@ struct EngramInfo {
+     int n_gram = 3, n_head = 8, pad_token_id = 0;
+     std::vector<uint64_t> mult, primes, offsets;
+     std::vector<int32_t> token_map;
++    uint8_t sha256[32] = {};
+     int n_cols() const { return (n_gram - 1) * n_head; }
+ };
+ 
+diff --git a/src/models/hy4flash/session_ring.cpp b/src/models/hy4flash/session_ring.cpp
+index f9af1474c..fcb3eba64 100644
+--- a/src/models/hy4flash/session_ring.cpp
++++ b/src/models/hy4flash/session_ring.cpp
+@@ -233,7 +233,9 @@ bool Session::file_open(std::string& err) {
+             return false;
+         }
+     }
+-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
++    if (!file_reads_.is_open() &&
++        !file_reads_.open(m_.path(), m_.fd(), m_.expert_spill_paths(), m_.pack().experts_range.offset,
++                          m_.pack().experts_range.bytes, m_.experts_sha256(), err)) {
+         file_close();
+         return false;
+     }
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 168abd4d0..def724d9d 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -606,6 +606,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
+     s.path = req.paths.front();
+     s.fd = fd_;
+     s.range = pack_.experts_range;
++    s.spill_paths = req.expert_spill_paths;
++    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
+     s.gpus = req.gpus;
+     s.diag_tier_ram = req.diag_tier_ram;
+     s.diag_tier_vram = req.diag_tier_vram;
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index fb122ffcb..e1076e98f 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt/artifact/dequant.hpp"
+ #include "basalt/core/loader.hpp"
+ #include "basalt/core/ram_table.hpp"
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/kernels/cpu/exl3_cpu.hpp"
+ #include "basalt/kernels/f16_bits.hpp"
+ #include "basalt/ngram/ple_reader.hpp"
+@@ -392,16 +393,31 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+         close();
+         return false;
+     }
++    std::string source_path = gguf_path;
++    uint64_t source_offset = impl_->file->data_start() + t->offset;
++    bool source_mapped_elsewhere = true;
++    if (!io.sidecar_path.empty()) {
++        uint64_t sidecar_off = 0;
++        if (!core::resolve_ple_sidecar(io.sidecar_path, impl_->n_rows, impl_->rb, nullptr, sidecar_off, err)) {
++            close();
++            return false;
++        }
++        source_path = io.sidecar_path;
++        source_offset = sidecar_off;
++        source_mapped_elsewhere = false;
++        basalt::log::info("basalt", "PLE sidecar: %s (offset %llu, %llu rows x %u B)",
++                          source_path.c_str(), (unsigned long long) source_offset,
++                          (unsigned long long) impl_->n_rows, (unsigned) impl_->rb);
++    }
+     if (io.mode == PleIo::Direct) {
+         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
+         // the table can enter this process's working set or the file cache through it.
+-        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+         const uint64_t n_rows = impl_->n_rows;
+         delete impl_->file;
+         impl_->file = nullptr;
+         impl_->data = nullptr;
+-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
+-                                impl_->rb)) {
++        if (!impl_->reader.open(source_path, source_offset, n_rows, io.max_inflight, io.cache_rows, err,
++                                impl_->rb, source_mapped_elsewhere)) {
+             close();
+             return false;
+         }
+@@ -412,13 +428,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+         // --ple-io ram: the table whole in anonymous memory on 2 MiB pages, held in RAM (core::RamTable, as
+         // DeepSeek-V4.1 and Hy4-flash keep theirs) instead of a 4 KiB-stuck file view.  Its bytes come with the
+         // start's pass (io.reads), or with a pass of their own here.
+-        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+         const uint64_t n_rows = impl_->n_rows;
+         delete impl_->file;
+         impl_->file = nullptr;
+         impl_->data = nullptr;
+         core::LoadPlan own;
+-        if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
++        if (!impl_->ram.open(source_path, source_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
+                              io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr)) {
+             close();
+             return false;
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index ee3e6cf1c..362836851 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -40,6 +40,9 @@ int vision(Context& context) {
+     std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
+     float* ple_emb_dev = nullptr;
+     float* ple_scratch = nullptr;
++    if (!has_ple && !o.ple_path.empty()) {
++        basalt::log::warn("basalt generate", "--ple-path ignored: this pack has no per-layer embedding table");
++    }
+     if (has_ple) {
+         if (!o.ple_io_given && basalt::core::current_device_integrated()) {
+             const uint64_t table_b = basalt::kernels::PleTable::table_bytes(o.model);
+@@ -65,6 +68,7 @@ int vision(Context& context) {
+         pio.lock = o.ple_io == "ram";
+         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
+         pio.consts = ple_consts;
++        pio.sidecar_path = o.ple_path;
+         pio.max_inflight = (uint32_t) o.ple_inflight;
+         pio.cache_rows = (uint64_t) o.ple_row_cache;
+         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first reads
+@@ -89,12 +93,13 @@ int vision(Context& context) {
+         if (pio.mode == basalt::kernels::PleIo::Direct) {
+             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
+             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
++            const std::string& ple_disk_path = o.ple_path.empty() ? o.model : o.ple_path;
+             std::string dev;
+-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
++            if (basalt::platform::disk_rotational(ple_disk_path, dev) == 1)
+                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
+                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
+                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
+-                                     "recommended", o.model.c_str(), dev.c_str());
++                                     "recommended", ple_disk_path.c_str(), dev.c_str());
+         }
+         if (pio.keepalive_ms > 0)
+             basalt::log::info("basalt generate", "the SSD is kept awake while rows are read: one page of the table after "
+diff --git a/src/ngram/ple_reader.cpp b/src/ngram/ple_reader.cpp
+index 22f189b2c..c20a06933 100644
+--- a/src/ngram/ple_reader.cpp
++++ b/src/ngram/ple_reader.cpp
+@@ -523,13 +523,14 @@ PleReader::~PleReader() {
+ }
+ 
+ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
+-                     uint64_t cache_rows, std::string& err, uint32_t row_bytes) {
++                     uint64_t cache_rows, std::string& err, uint32_t row_bytes, bool mapped_elsewhere) {
+     close();
+     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
+     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
+-    // the table is a section of the model file, which the expert source maps and the loaders read
+-    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
++    // When reading from the shared model pack, `mapped_elsewhere` is true so Windows avoids synchronizing against
++    // mapped views; an isolated `--ple-path` sidecar passes false for unbuffered overlapped reads.
++    if (!impl_->file.open(path, err, 0, mapped_elsewhere)) return false;
+     impl_->row_bytes = row_bytes;
+     const uint64_t fsize = impl_->file.size();
+     if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 39e73147c..f9c3c5b58 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -313,6 +313,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
+         break;
+     }
+     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
++    case Flag::ple_path: o.ple_path = text; break;
++    case Flag::expert_spill_path: o.expert_spill_path = text; break;
+     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
+     case Flag::spec_oracle: o.spec_oracle = text; break;
+     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index 3b630509f..2b57b32bc 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -9,6 +9,8 @@
+ "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
+ "  --ple-io direct|ram  n-gram table reads. direct (default): 4 KiB SSD\n"
+ "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start\n"
++"  --ple-path FILE      sidecar file holding the n-gram/Engram table on a separate drive\n"
++"                       (BASALTPL header or exact-size raw table)\n"
+ "  --ple-row-cache N    bounded cache of fetched n-gram rows (default 1048576; 0 = off)\n"
+ "  --ple-inflight N     outstanding SSD reads (default 256)\n"
+ "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
+@@ -301,6 +303,9 @@
+ "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
+ "                       auto when not set: what fits);\n"
+ "                       the page-locked copy can be smaller to leave the RAM floor free.\n"
++"  --expert-spill-path PATHS  comma-separated secondary expert-spill sidecars (BASALTXS partial\n"
++"                       extent sidecar, raw experts section copy, or full pack mirror) for\n"
++"                       weighted multi-drive reads\n"
+ "  --image FILE         a picture for the one-shot prompt: its embedding block goes before the prompt\n"
+ "                       token at --image-at N (every --image needs one; they rise and stay inside the prompt)\n"
+ "  --image-at N         the prompt index of the --image before it\n"
+diff --git a/src/program/generate/adapter.cpp b/src/program/generate/adapter.cpp
+index fde6e66de..31c97ee3d 100644
+--- a/src/program/generate/adapter.cpp
++++ b/src/program/generate/adapter.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/core/model_file.hpp"
+ #include "basalt/core/progress.hpp"
+ #include "basalt/core/shipped_profiles.hpp"
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/model/adapter.hpp"
+ #include "basalt/model/batch_check.hpp"
+@@ -454,6 +455,14 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
+     lreq.kv = o.kv;
+     lreq.adapters = o.adapters;
+     lreq.ple_io = o.ple_io;
++    lreq.ple_path = o.ple_path;
++    if (!o.expert_spill_path.empty()) {
++        std::string parse_err;
++        if (!core::parse_path_list(o.expert_spill_path, lreq.expert_spill_paths, parse_err)) {
++            basalt::log::error("basalt", "--expert-spill-path: %s", parse_err.c_str());
++            return false;
++        }
++    }
+     lreq.ple_row_cache = o.engram_cache_rows;
+     lreq.rope = o.rope;
+     lreq.route = o.route;
+diff --git a/tests/ngram/ple_sidecar_test.cpp b/tests/ngram/ple_sidecar_test.cpp
+new file mode 100644
+index 000000000..b2b19b539
+--- /dev/null
++++ b/tests/ngram/ple_sidecar_test.cpp
+@@ -0,0 +1,132 @@
++// tests/ngram/ple_sidecar_test.cpp - isolated --ple-path sidecar bit-exact parity and error checks (CPU only).
++#include "basalt/core/sidecar.hpp"
++#include "basalt/ngram/ple_reader.hpp"
++#include "basalt/platform/file.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_fail = 0;
++#define CHECK(c)                                                              \
++    do {                                                                      \
++        if (!(c)) {                                                           \
++            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
++            ++g_fail;                                                         \
++        }                                                                     \
++    } while (0)
++
++uint64_t splitmix64(uint64_t x) {
++    x += 0x9E3779B97F4A7C15ull;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
++    return x ^ (x >> 31);
++}
++
++bool write_file(const std::string& path, const std::vector<uint8_t>& bytes) {
++    std::FILE* f = basalt::platform::open_file_utf8(path, "wb");
++    if (!f) return false;
++    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
++    std::fclose(f);
++    return ok;
++}
++
++void verify_row_width(const std::string& prefix, uint32_t row_bytes) {
++    using basalt::core::kPleSidecarMagic;
++    using basalt::core::kSidecarVersion;
++    using basalt::core::PleSidecarHeader;
++    using basalt::core::resolve_ple_sidecar;
++    using basalt::ngram::PleReader;
++
++    constexpr uint64_t kRows = 2048;
++    constexpr uint64_t kPackOffset = 8192;  // simulated in-pack table offset
++    const uint64_t table_bytes = kRows * (uint64_t) row_bytes;
++
++    std::vector<uint8_t> table((size_t) table_bytes);
++    for (size_t i = 0; i < table.size(); ++i) table[i] = (uint8_t) (splitmix64(i + row_bytes * 997ull) & 0xFFu);
++
++    // Monolithic pack file (table at kPackOffset)
++    const std::string p_pack = prefix + "_pack_" + std::to_string(row_bytes) + ".bin";
++    {
++        std::vector<uint8_t> pack((size_t) (kPackOffset + table_bytes + 4096), 0xCC);
++        std::memcpy(pack.data() + kPackOffset, table.data(), (size_t) table_bytes);
++        CHECK(write_file(p_pack, pack));
++    }
++
++    // BASALTPL headered sidecar file
++    const std::string p_hdr = prefix + "_ple_" + std::to_string(row_bytes) + ".bpl";
++    {
++        PleSidecarHeader h{};
++        std::memcpy(h.magic, kPleSidecarMagic, 8);
++        h.version = kSidecarVersion;
++        h.row_bytes = row_bytes;
++        h.n_rows = kRows;
++        h.data_offset = 4096;
++        h.data_bytes = table_bytes;
++        std::vector<uint8_t> buf((size_t) (4096 + table_bytes), 0);
++        std::memcpy(buf.data(), &h, sizeof h);
++        std::memcpy(buf.data() + 4096, table.data(), (size_t) table_bytes);
++        CHECK(write_file(p_hdr, buf));
++    }
++
++    // Raw exact-size sidecar file
++    const std::string p_raw = prefix + "_ple_" + std::to_string(row_bytes) + ".raw";
++    CHECK(write_file(p_raw, table));
++
++    uint64_t hdr_off = 0, raw_off = 999;
++    std::string err;
++    CHECK(resolve_ple_sidecar(p_hdr, kRows, row_bytes, nullptr, hdr_off, err) && hdr_off == 4096);
++    CHECK(resolve_ple_sidecar(p_raw, kRows, row_bytes, nullptr, raw_off, err) && raw_off == 0);
++
++    PleReader r_pack, r_hdr, r_raw;
++    CHECK(r_pack.open(p_pack, kPackOffset, kRows, 64, 0, err, row_bytes, /*mapped_elsewhere=*/true));
++    CHECK(r_hdr.open(p_hdr, hdr_off, kRows, 64, 0, err, row_bytes, /*mapped_elsewhere=*/false));
++    CHECK(r_raw.open(p_raw, raw_off, kRows, 64, 0, err, row_bytes, /*mapped_elsewhere=*/false));
++
++    // Scattered query covering page-straddling rows + out-of-range row (must return zeros identically)
++    std::vector<uint32_t> query;
++    for (uint32_t i = 0; i < 64; ++i) query.push_back((uint32_t) (splitmix64(i + 17) % kRows));
++    query.push_back((uint32_t) kRows + 5);  // out of range -> zeros
++
++    std::vector<uint8_t> out_pack(query.size() * row_bytes, 0xAA);
++    std::vector<uint8_t> out_hdr(query.size() * row_bytes, 0xBB);
++    std::vector<uint8_t> out_raw(query.size() * row_bytes, 0xCC);
++
++    const auto t_pack = r_pack.issue(query.data(), query.size(), out_pack.data());
++    const auto t_hdr = r_hdr.issue(query.data(), query.size(), out_hdr.data());
++    const auto t_raw = r_raw.issue(query.data(), query.size(), out_raw.data());
++    CHECK(r_pack.collect(t_pack, err));
++    CHECK(r_hdr.collect(t_hdr, err));
++    CHECK(r_raw.collect(t_raw, err));
++
++    CHECK(out_pack == out_hdr);
++    CHECK(out_pack == out_raw);
++    for (size_t i = 0; i < query.size(); ++i) {
++        const uint8_t* got = out_hdr.data() + i * row_bytes;
++        if (query[i] < kRows) {
++            CHECK(std::memcmp(got, table.data() + (size_t) query[i] * row_bytes, row_bytes) == 0);
++        } else {
++            for (uint32_t b = 0; b < row_bytes; ++b) CHECK(got[b] == 0);
++        }
++    }
++
++    r_pack.close();
++    r_hdr.close();
++    r_raw.close();
++    basalt::platform::remove_file(p_pack);
++    basalt::platform::remove_file(p_hdr);
++    basalt::platform::remove_file(p_raw);
++}
++
++}  // namespace
++
++int main() {
++    const std::string prefix = basalt::platform::temp_dir() + "/basalt_ple_sidecar_test";
++    for (uint32_t rb : {90u, 96u, 144u, 160u, 170u, 320u}) verify_row_width(prefix, rb);
++    if (g_fail) return 1;
++    std::printf("ple_sidecar_test: ok\n");
++    return 0;
++}
+-- 
+2.53.0
+

@@ -1,0 +1,1108 @@
+From 4489fbf18e8a8a27c8d82d1733a5c7ff1bb66ce0 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:06:05 -0600
+Subject: [PATCH 1/4] platform: add multi-drive JSWQ unbuffered reader
+
+---
+ cmake/platform.cmake                          |   1 +
+ cmake/tests_host.cmake                        |   2 +-
+ include/basalt/platform/multi_direct_file.hpp | 152 ++++++
+ src/platform/multi_direct_file.cpp            | 505 ++++++++++++++++++
+ tests/platform/multi_direct_file_test.cpp     | 389 ++++++++++++++
+ 5 files changed, 1048 insertions(+), 1 deletion(-)
+ create mode 100644 include/basalt/platform/multi_direct_file.hpp
+ create mode 100644 src/platform/multi_direct_file.cpp
+ create mode 100644 tests/platform/multi_direct_file_test.cpp
+
+diff --git a/cmake/platform.cmake b/cmake/platform.cmake
+index 28519c506..561c362b4 100644
+--- a/cmake/platform.cmake
++++ b/cmake/platform.cmake
+@@ -64,6 +64,7 @@ add_library(platform STATIC
+   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/memory_advise.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory_available.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/direct_file_posix.cpp
++  ${BASALT_CMAKE_ROOT}/src/platform/multi_direct_file.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 71dd4314e..8adc0509f 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -46,7 +46,7 @@ endif()
+ 
+ # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
+ # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
+-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test direct_file_rw_test)
++foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test direct_file_rw_test multi_direct_file_test)
+   add_executable(platform_${_t} tests/platform/${_t}.cpp)
+   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
+   target_include_directories(platform_${_t} PRIVATE include)
+diff --git a/include/basalt/platform/multi_direct_file.hpp b/include/basalt/platform/multi_direct_file.hpp
+new file mode 100644
+index 000000000..ddae69ee8
+--- /dev/null
++++ b/include/basalt/platform/multi_direct_file.hpp
+@@ -0,0 +1,152 @@
++// include/basalt/platform/multi_direct_file.hpp - multi-drive JSWQ unbuffered async file reader.
++//
++// Coordinates one primary DirectFile and zero or more secondary DirectFile instances holding full mirrors or
++// sorted extent subsets of the same logical byte space. When only one file covers a full range with zero base
++// offset, submit/wait/wake forward directly to that DirectFile with zero extra threads or locks.
++//
++// With multiple drives, each read is dispatched across all drives covering the requested byte range using
++// Join-Shortest-Weighted-Queue (JSWQ): argmin_i ((in_flight_bytes[i] + req_bytes) / bw_bps[i]), where each
++// drive's throughput bw_bps[i] is tracked online via an active-window exponential moving average.
++#pragma once
++
++#include "basalt/platform/direct_file.hpp"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace basalt::platform {
++
++/// One contiguous 4096-aligned mapping from logical offsets to local file offsets on a secondary drive.
++struct DriveExtent {
++    uint64_t logical_offset = 0;
++    uint64_t length = 0;
++    uint64_t local_offset = 0;
++};
++
++/// Describes one backing file attached to a MultiDirectFile.
++struct DriveSpec {
++    std::string path;
++    int workers = 0;
++    bool mapped_elsewhere = false;
++    bool full_coverage = true;
++    uint64_t logical_base = 0;    ///< start of covered logical range when full_coverage is true
++    uint64_t local_base = 0;      ///< matching start offset in `path` when full_coverage is true
++    uint64_t coverage_bytes = 0;  ///< 0 = full file size minus local_base when full_coverage is true
++    std::vector<DriveExtent> extents;  ///< sorted non-overlapping extents when full_coverage is false
++};
++
++struct DriveStats {
++    uint64_t reads = 0;
++    uint64_t bytes = 0;
++    uint64_t errors = 0;
++    uint64_t in_flight_bytes = 0;
++    double bw_bps = 0.0;
++};
++
++/// Stateless-interface Join-Shortest-Weighted-Queue (JSWQ) scheduler with active-window EMA bandwidth tracking.
++class JswqScheduler {
++public:
++    static constexpr double kDefaultBwBps = 2.0e9;
++    static constexpr double kMinBwBps = 1.0e6;
++    static constexpr double kMaxBwBps = 1.0e11;
++    static constexpr double kWindowUs = 2000.0;
++    static constexpr double kEmaAlpha = 0.20;
++
++    explicit JswqScheduler(size_t drive_count = 0, double initial_bw_bps = kDefaultBwBps);
++
++    void reset(size_t drive_count, double initial_bw_bps = kDefaultBwBps);
++    size_t drive_count() const { return drives_.size(); }
++
++    /// Picks the candidate drive index minimizing (in_flight_bytes + length) / bw_bps.
++    /// Returns -1 when `candidates` is empty.
++    int select(const int* candidates, size_t count, uint32_t length) const;
++
++    /// Records a newly submitted read on `drive` at monotonic timestamp `now_us`.
++    void on_submit(int drive, uint32_t length, double now_us);
++
++    /// Records a completed read on `drive` at monotonic timestamp `now_us`.
++    void on_complete(int drive, uint32_t submitted_length, uint32_t bytes_transferred, double now_us, bool ok);
++
++    /// Reverts a submission that failed before entering the underlying queue.
++    void on_submit_failed(int drive, uint32_t length);
++
++    /// Sets a drive's bandwidth estimate explicitly (primarily for deterministic testing).
++    void set_bw_bps(int drive, double bw_bps);
++
++    /// Aggregate effective bandwidth across all configured drives (sum of per-drive EMA estimates).
++    double total_bw_bps() const;
++
++    /// Sum of EMA bandwidth estimates across drives with at least one completed window (0 when unmeasured).
++    double measured_bw_bps() const;
++
++    DriveStats stats(int drive) const;
++
++private:
++    struct State {
++        uint64_t in_flight_bytes = 0;
++        uint64_t reads = 0;
++        uint64_t bytes = 0;
++        uint64_t errors = 0;
++        uint64_t samples = 0;
++        double bw_bps = kDefaultBwBps;
++        double busy_since_us = 0.0;
++        uint64_t window_bytes = 0;
++        bool busy = false;
++    };
++    std::vector<State> drives_;
++};
++
++class MultiDirectFile {
++public:
++    static constexpr size_t kMaxDrives = 16;
++    static constexpr uint64_t WAKE_TAG = DirectFile::WAKE_TAG;
++
++    MultiDirectFile();
++    ~MultiDirectFile();
++    MultiDirectFile(const MultiDirectFile&) = delete;
++    MultiDirectFile& operator=(const MultiDirectFile&) = delete;
++
++    /// Opens a single backing file (zero-overhead direct passthrough).
++    bool open_single(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
++
++    /// Opens one or more backing files. Drive 0 is the primary; additional drives carry full mirrors or extent maps.
++    /// Fails cleanly without leaking handles if any drive cannot be opened or has invalid extents.
++    bool open(const std::vector<DriveSpec>& specs, std::string& err);
++
++    void close();
++    bool is_open() const;
++    /// True when more than one drive is active and requests flow through JSWQ dispatch.
++    bool is_multi() const;
++    size_t drive_count() const;
++    /// True when the primary drive (or any active drive) bypasses the OS page cache.
++    bool bypasses_cache() const;
++    /// Primary backing file size in bytes.
++    uint64_t size() const;
++    static constexpr uint32_t alignment() { return DirectFile::alignment(); }
++
++    /// Queue one aligned read at a logical byte offset.
++    bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
++
++    /// Queue a batch of aligned reads; returns leading accepted count.
++    size_t submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
++
++    /// Wait for up to `max` completions; `timeout_ms` < 0 waits indefinitely, 0 polls.
++    int wait(Completion* out, int max, int timeout_ms);
++
++    /// Wake a thread blocked in `wait` (delivers one WAKE_TAG completion).
++    void wake();
++
++    /// Effective aggregate read bandwidth estimated across active drives (bytes/sec).
++    double effective_bw_bps() const;
++
++    /// Snapshot of per-drive counters and bandwidth estimates.
++    std::vector<DriveStats> drive_stats() const;
++
++private:
++    struct Impl;
++    Impl* impl_ = nullptr;
++};
++
++}  // namespace basalt::platform
+diff --git a/src/platform/multi_direct_file.cpp b/src/platform/multi_direct_file.cpp
+new file mode 100644
+index 000000000..4a5810bfb
+--- /dev/null
++++ b/src/platform/multi_direct_file.cpp
+@@ -0,0 +1,505 @@
++// src/platform/multi_direct_file.cpp - multi-drive JSWQ unbuffered async file reader.
++#include "basalt/platform/multi_direct_file.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <deque>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++#include <utility>
++
++namespace basalt::platform {
++namespace {
++
++constexpr uint64_t kAlign = DirectFile::alignment();
++
++bool aligned_range(uint64_t off, uint64_t len) {
++    return len > 0 && (off % kAlign) == 0 && (len % kAlign) == 0 && off <= UINT64_MAX - len;
++}
++
++bool valid_extents(const std::vector<DriveExtent>& extents, uint64_t file_size, std::string& err) {
++    uint64_t prev_end = 0;
++    for (size_t i = 0; i < extents.size(); ++i) {
++        const DriveExtent& e = extents[i];
++        if (!aligned_range(e.logical_offset, e.length) || !aligned_range(e.local_offset, e.length)) {
++            err = "MultiDirectFile: extent is not sector-aligned";
++            return false;
++        }
++        if (i > 0 && e.logical_offset < prev_end) {
++            err = "MultiDirectFile: extents must be sorted and non-overlapping";
++            return false;
++        }
++        if (e.local_offset + e.length > file_size) {
++            err = "MultiDirectFile: extent lies past end of backing file";
++            return false;
++        }
++        prev_end = e.logical_offset + e.length;
++    }
++    return true;
++}
++
++}  // namespace
++
++// ------------------------------------------------------------------------------------------------ JswqScheduler
++
++JswqScheduler::JswqScheduler(size_t drive_count, double initial_bw_bps) {
++    reset(drive_count, initial_bw_bps);
++}
++
++void JswqScheduler::reset(size_t drive_count, double initial_bw_bps) {
++    const double bw = std::clamp(initial_bw_bps, kMinBwBps, kMaxBwBps);
++    drives_.assign(drive_count, State{});
++    for (State& s : drives_) s.bw_bps = bw;
++}
++
++int JswqScheduler::select(const int* candidates, size_t count, uint32_t length) const {
++    if (candidates == nullptr || count == 0) return -1;
++    int best = -1;
++    double best_score = std::numeric_limits<double>::infinity();
++    for (size_t i = 0; i < count; ++i) {
++        const int d = candidates[i];
++        if (d < 0 || (size_t) d >= drives_.size()) continue;
++        const State& s = drives_[(size_t) d];
++        const double bw = std::max(s.bw_bps, kMinBwBps);
++        const double score = static_cast<double>(s.in_flight_bytes + (uint64_t) length) / bw;
++        if (best < 0 || score < best_score || (score == best_score && d < best)) {
++            best = d;
++            best_score = score;
++        }
++    }
++    return best;
++}
++
++void JswqScheduler::on_submit(int drive, uint32_t length, double now) {
++    if (drive < 0 || (size_t) drive >= drives_.size()) return;
++    State& s = drives_[(size_t) drive];
++    if (!s.busy) {
++        s.busy = true;
++        s.busy_since_us = now;
++        s.window_bytes = 0;
++    }
++    s.in_flight_bytes += length;
++}
++
++void JswqScheduler::on_submit_failed(int drive, uint32_t length) {
++    if (drive < 0 || (size_t) drive >= drives_.size()) return;
++    State& s = drives_[(size_t) drive];
++    s.in_flight_bytes = s.in_flight_bytes >= length ? s.in_flight_bytes - length : 0;
++    if (s.in_flight_bytes == 0) {
++        s.busy = false;
++        s.window_bytes = 0;
++    }
++}
++
++void JswqScheduler::on_complete(int drive, uint32_t submitted_length, uint32_t bytes_transferred, double now, bool ok) {
++    if (drive < 0 || (size_t) drive >= drives_.size()) return;
++    State& s = drives_[(size_t) drive];
++    s.in_flight_bytes = s.in_flight_bytes >= submitted_length ? s.in_flight_bytes - submitted_length : 0;
++    if (ok) {
++        ++s.reads;
++        s.bytes += bytes_transferred;
++        s.window_bytes += bytes_transferred;
++        const double elapsed_us = now - s.busy_since_us;
++        const bool idle = s.in_flight_bytes == 0;
++        if (s.window_bytes > 0 && (idle || elapsed_us >= kWindowUs)) {
++            const double dt_s = std::max(elapsed_us, 1.0) * 1e-6;
++            const double inst_bw = std::clamp(static_cast<double>(s.window_bytes) / dt_s, kMinBwBps, kMaxBwBps);
++            s.bw_bps = s.samples == 0 ? inst_bw : (1.0 - kEmaAlpha) * s.bw_bps + kEmaAlpha * inst_bw;
++            ++s.samples;
++            s.window_bytes = 0;
++            s.busy_since_us = now;
++        }
++        if (idle) s.busy = false;
++    } else {
++        ++s.errors;
++        if (s.in_flight_bytes == 0) {
++            s.busy = false;
++            s.window_bytes = 0;
++        }
++    }
++}
++
++void JswqScheduler::set_bw_bps(int drive, double bw_bps) {
++    if (drive < 0 || (size_t) drive >= drives_.size()) return;
++    drives_[(size_t) drive].bw_bps = std::clamp(bw_bps, kMinBwBps, kMaxBwBps);
++    if (drives_[(size_t) drive].samples == 0) drives_[(size_t) drive].samples = 1;
++}
++
++double JswqScheduler::total_bw_bps() const {
++    double sum = 0.0;
++    for (const State& s : drives_) sum += s.bw_bps;
++    return sum;
++}
++
++double JswqScheduler::measured_bw_bps() const {
++    double sum = 0.0;
++    for (const State& s : drives_) {
++        if (s.samples > 0) sum += s.bw_bps;
++    }
++    return sum;
++}
++
++DriveStats JswqScheduler::stats(int drive) const {
++    if (drive < 0 || (size_t) drive >= drives_.size()) return {};
++    const State& s = drives_[(size_t) drive];
++    return DriveStats{s.reads, s.bytes, s.errors, s.in_flight_bytes, s.bw_bps};
++}
++
++// ------------------------------------------------------------------------------------------------ MultiDirectFile
++
++struct MultiDirectFile::Impl {
++    struct Drive {
++        DirectFile file;
++        bool is_primary = false;
++        bool full_coverage = true;
++        uint64_t logical_base = 0;
++        uint64_t local_base = 0;
++        uint64_t coverage_bytes = 0;
++        std::vector<DriveExtent> extents;
++        std::thread reaper;
++
++        bool resolve(uint64_t logical_offset, uint32_t length, uint64_t& local_offset) const {
++            if (length == 0 || logical_offset > UINT64_MAX - length) return false;
++            if (full_coverage) {
++                if (logical_offset < logical_base) return false;
++                const uint64_t rel = logical_offset - logical_base;
++                if (coverage_bytes > 0) {
++                    if (is_primary) {
++                        // Allow a short read at the final aligned page on the primary file, matching DirectFile.
++                        if (rel >= coverage_bytes) return false;
++                    } else {
++                        if (rel > coverage_bytes || (uint64_t) length > coverage_bytes - rel) return false;
++                    }
++                }
++                if (rel > UINT64_MAX - local_base) return false;
++                local_offset = local_base + rel;
++                return true;
++            }
++            if (extents.empty()) return false;
++            auto it = std::upper_bound(
++                extents.begin(), extents.end(), logical_offset,
++                [](uint64_t off, const DriveExtent& e) { return off < e.logical_offset; });
++            if (it == extents.begin()) return false;
++            --it;
++            const uint64_t rel = logical_offset - it->logical_offset;
++            if (rel > it->length || (uint64_t) length > it->length - rel) return false;
++            local_offset = it->local_offset + rel;
++            return true;
++        }
++    };
++
++    struct InflightMeta {
++        uint64_t user_tag = 0;
++        uint32_t submitted_length = 0;
++        int drive = 0;
++    };
++
++    std::vector<std::unique_ptr<Drive>> drives;
++    bool direct_passthrough = false;
++    bool open_state = false;
++
++    mutable std::mutex mu;
++    std::condition_variable cv;
++    JswqScheduler sched;
++    uint64_t next_id = 1;
++    std::unordered_map<uint64_t, InflightMeta> inflight;
++    std::deque<Completion> ready;
++    std::atomic<bool> stop{false};
++
++    void reaper_loop(int drive_idx) {
++        Drive& drv = *drives[(size_t) drive_idx];
++        Completion buf[64];
++        while (!stop.load(std::memory_order_acquire)) {
++            const int n = drv.file.wait(buf, 64, -1);
++            if (n <= 0) {
++                if (stop.load(std::memory_order_acquire) || !drv.file.is_open()) break;
++                continue;
++            }
++            const double now = now_us();
++            bool pushed = false;
++            {
++                std::lock_guard<std::mutex> lk(mu);
++                for (int i = 0; i < n; ++i) {
++                    if (buf[i].tag == DirectFile::WAKE_TAG) continue;
++                    auto it = inflight.find(buf[i].tag);
++                    if (it == inflight.end()) continue;
++                    const InflightMeta meta = it->second;
++                    inflight.erase(it);
++                    sched.on_complete(meta.drive, meta.submitted_length, buf[i].bytes, now, buf[i].ok);
++                    ready.push_back(Completion{meta.user_tag, buf[i].bytes, buf[i].ok, buf[i].os_error});
++                    pushed = true;
++                }
++            }
++            if (pushed) cv.notify_one();
++        }
++    }
++};
++
++MultiDirectFile::MultiDirectFile() : impl_(new Impl) {}
++
++MultiDirectFile::~MultiDirectFile() {
++    close();
++    delete impl_;
++}
++
++bool MultiDirectFile::open_single(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
++    DriveSpec spec;
++    spec.path = path;
++    spec.workers = workers;
++    spec.mapped_elsewhere = mapped_elsewhere;
++    spec.full_coverage = true;
++    return open({spec}, err);
++}
++
++bool MultiDirectFile::open(const std::vector<DriveSpec>& specs, std::string& err) {
++    close();
++    if (specs.empty()) {
++        err = "MultiDirectFile: at least one backing file is required";
++        return false;
++    }
++    if (specs.size() > kMaxDrives) {
++        err = "MultiDirectFile: too many backing files";
++        return false;
++    }
++
++    std::vector<std::unique_ptr<Impl::Drive>> opened;
++    opened.reserve(specs.size());
++    for (size_t i = 0; i < specs.size(); ++i) {
++        const DriveSpec& s = specs[i];
++        auto d = std::make_unique<Impl::Drive>();
++        d->is_primary = (i == 0);
++        if (!d->file.open(s.path, err, s.workers, s.mapped_elsewhere)) return false;
++        const uint64_t fsz = d->file.size();
++        d->full_coverage = s.full_coverage;
++        if (s.full_coverage) {
++            if ((s.logical_base % kAlign) != 0 || (s.local_base % kAlign) != 0) {
++                err = "MultiDirectFile: base offsets must be sector-aligned for " + s.path;
++                return false;
++            }
++            if (s.local_base > fsz) {
++                err = "MultiDirectFile: local_base past end of " + s.path;
++                return false;
++            }
++            const uint64_t avail = fsz - s.local_base;
++            if (s.coverage_bytes > avail) {
++                err = "MultiDirectFile: coverage_bytes past end of " + s.path;
++                return false;
++            }
++            d->logical_base = s.logical_base;
++            d->local_base = s.local_base;
++            d->coverage_bytes = s.coverage_bytes != 0 ? s.coverage_bytes : avail;
++        } else {
++            if (!valid_extents(s.extents, fsz, err)) return false;
++            d->extents = s.extents;
++        }
++        opened.push_back(std::move(d));
++    }
++
++    impl_->drives = std::move(opened);
++    impl_->direct_passthrough = (impl_->drives.size() == 1 && impl_->drives[0]->full_coverage &&
++                                 impl_->drives[0]->logical_base == 0 && impl_->drives[0]->local_base == 0);
++    impl_->sched.reset(impl_->drives.size());
++    impl_->next_id = 1;
++    impl_->inflight.clear();
++    impl_->ready.clear();
++    impl_->stop.store(false, std::memory_order_release);
++    impl_->open_state = true;
++
++    if (!impl_->direct_passthrough) {
++        try {
++            for (size_t i = 0; i < impl_->drives.size(); ++i) {
++                impl_->drives[i]->reaper = std::thread([this, idx = (int) i] { impl_->reaper_loop(idx); });
++            }
++        } catch (const std::exception& e) {
++            close();
++            err = std::string("MultiDirectFile: cannot start completion reaper: ") + e.what();
++            return false;
++        }
++    }
++    return true;
++}
++
++void MultiDirectFile::close() {
++    if (!impl_->open_state && impl_->drives.empty()) return;
++    impl_->stop.store(true, std::memory_order_release);
++    for (auto& d : impl_->drives) {
++        if (d) d->file.wake();
++    }
++    for (auto& d : impl_->drives) {
++        if (d && d->reaper.joinable()) d->reaper.join();
++    }
++    for (auto& d : impl_->drives) {
++        if (d) d->file.close();
++    }
++    impl_->drives.clear();
++    {
++        std::lock_guard<std::mutex> lk(impl_->mu);
++        impl_->inflight.clear();
++        impl_->ready.clear();
++        impl_->sched.reset(0);
++    }
++    impl_->direct_passthrough = false;
++    impl_->open_state = false;
++}
++
++bool MultiDirectFile::is_open() const { return impl_->open_state; }
++bool MultiDirectFile::is_multi() const { return impl_->open_state && impl_->drives.size() > 1; }
++size_t MultiDirectFile::drive_count() const { return impl_->drives.size(); }
++
++bool MultiDirectFile::bypasses_cache() const {
++    if (!impl_->open_state || impl_->drives.empty()) return false;
++    for (const auto& d : impl_->drives) {
++        if (d->file.bypasses_cache()) return true;
++    }
++    return false;
++}
++
++uint64_t MultiDirectFile::size() const {
++    return impl_->drives.empty() ? 0 : impl_->drives[0]->file.size();
++}
++
++bool MultiDirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
++    if (!impl_->open_state) {
++        err = "MultiDirectFile: not open";
++        return false;
++    }
++    if (impl_->direct_passthrough) {
++        return impl_->drives[0]->file.submit(offset, buffer, length, tag, err);
++    }
++    if (buffer == nullptr || length == 0 || (offset % kAlign) != 0 || (length % kAlign) != 0 ||
++        (reinterpret_cast<uintptr_t>(buffer) % kAlign) != 0) {
++        err = "MultiDirectFile: unaligned request";
++        return false;
++    }
++
++    int candidates[kMaxDrives];
++    uint64_t local_offs[kMaxDrives];
++    size_t n_cand = 0;
++    for (size_t i = 0; i < impl_->drives.size(); ++i) {
++        uint64_t loff = 0;
++        if (impl_->drives[i]->resolve(offset, length, loff)) {
++            candidates[n_cand] = (int) i;
++            local_offs[i] = loff;
++            ++n_cand;
++        }
++    }
++    if (n_cand == 0) {
++        err = "MultiDirectFile: logical range has no covering drive";
++        return false;
++    }
++
++    while (n_cand > 0) {
++        int chosen = -1;
++        uint64_t internal_id = 0;
++        const double now = now_us();
++        {
++            std::lock_guard<std::mutex> lk(impl_->mu);
++            chosen = impl_->sched.select(candidates, n_cand, length);
++            if (chosen < 0) {
++                err = "MultiDirectFile: no candidate drive available";
++                return false;
++            }
++            internal_id = impl_->next_id++;
++            if (internal_id == 0 || internal_id == DirectFile::WAKE_TAG) internal_id = impl_->next_id++;
++            impl_->inflight.emplace(internal_id, Impl::InflightMeta{tag, length, chosen});
++            impl_->sched.on_submit(chosen, length, now);
++        }
++        std::string sub_err;
++        if (impl_->drives[(size_t) chosen]->file.submit(local_offs[(size_t) chosen], buffer, length, internal_id,
++                                                        sub_err)) {
++            return true;
++        }
++        {
++            std::lock_guard<std::mutex> lk(impl_->mu);
++            impl_->inflight.erase(internal_id);
++            impl_->sched.on_submit_failed(chosen, length);
++        }
++        err = sub_err;
++        // Remove the failed drive from candidates and retry any remaining covering drive.
++        size_t keep = 0;
++        for (size_t i = 0; i < n_cand; ++i) {
++            if (candidates[i] != chosen) candidates[keep++] = candidates[i];
++        }
++        n_cand = keep;
++    }
++    return false;
++}
++
++size_t MultiDirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string& err) {
++    if (count == 0) return 0;
++    if (!impl_->open_state) {
++        err = "MultiDirectFile: not open";
++        return 0;
++    }
++    if (impl_->direct_passthrough) {
++        return impl_->drives[0]->file.submit_batch(reqs, count, err);
++    }
++    if (reqs == nullptr) {
++        err = "MultiDirectFile: unaligned request";
++        return 0;
++    }
++    size_t accepted = 0;
++    for (size_t i = 0; i < count; ++i) {
++        if (!submit(reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag, err)) break;
++        ++accepted;
++    }
++    return accepted;
++}
++
++int MultiDirectFile::wait(Completion* out, int max, int timeout_ms) {
++    if (!impl_->open_state || max <= 0 || out == nullptr) return 0;
++    if (impl_->direct_passthrough) {
++        return impl_->drives[0]->file.wait(out, max, timeout_ms);
++    }
++    std::unique_lock<std::mutex> lk(impl_->mu);
++    auto has_work = [&] { return !impl_->ready.empty() || impl_->stop.load(std::memory_order_acquire); };
++    if (!has_work()) {
++        if (timeout_ms == 0) return 0;
++        if (timeout_ms < 0) {
++            impl_->cv.wait(lk, has_work);
++        } else {
++            impl_->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), has_work);
++        }
++    }
++    int n = 0;
++    while (n < max && !impl_->ready.empty()) {
++        out[n++] = impl_->ready.front();
++        impl_->ready.pop_front();
++    }
++    return n;
++}
++
++void MultiDirectFile::wake() {
++    if (!impl_->open_state) return;
++    if (impl_->direct_passthrough) {
++        impl_->drives[0]->file.wake();
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lk(impl_->mu);
++        impl_->ready.push_back(Completion{WAKE_TAG, 0, true, 0});
++    }
++    impl_->cv.notify_all();
++}
++
++double MultiDirectFile::effective_bw_bps() const {
++    if (!impl_->open_state) return 0.0;
++    std::lock_guard<std::mutex> lk(impl_->mu);
++    return impl_->sched.measured_bw_bps();
++}
++
++std::vector<DriveStats> MultiDirectFile::drive_stats() const {
++    std::vector<DriveStats> out;
++    std::lock_guard<std::mutex> lk(impl_->mu);
++    const size_t n = impl_->sched.drive_count();
++    out.reserve(n);
++    for (size_t i = 0; i < n; ++i) out.push_back(impl_->sched.stats((int) i));
++    return out;
++}
++
++}  // namespace basalt::platform
+diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
+new file mode 100644
+index 000000000..40bba9e54
+--- /dev/null
++++ b/tests/platform/multi_direct_file_test.cpp
+@@ -0,0 +1,389 @@
++// tests/platform/multi_direct_file_test.cpp - JSWQ multi-drive unbuffered reader unit & parity tests (CPU only).
++#include "basalt/platform/multi_direct_file.hpp"
++
++#include "basalt/platform/file.hpp"
++#include "basalt/platform/system.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <queue>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_fail = 0;
++#define CHECK(c)                                                              \
++    do {                                                                      \
++        if (!(c)) {                                                           \
++            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
++            ++g_fail;                                                         \
++        }                                                                     \
++    } while (0)
++
++uint64_t splitmix64(uint64_t x) {
++    x += 0x9E3779B97F4A7C15ull;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
++    return x ^ (x >> 31);
++}
++
++uint64_t fnv1a_pages(const uint8_t* buf, size_t len) {
++    uint64_t h = 14695981039346656037ull;
++    for (size_t off = 0; off < len; off += 4096) {
++        const size_t n = std::min<size_t>(64, len - off);
++        for (size_t i = 0; i < n; ++i) {
++            h ^= buf[off + i];
++            h *= 1099511628211ull;
++        }
++    }
++    return h;
++}
++
++std::vector<uint8_t> make_splitmix_bytes(size_t bytes, uint64_t seed) {
++    std::vector<uint8_t> out(bytes);
++    uint64_t* words = reinterpret_cast<uint64_t*>(out.data());
++    for (size_t i = 0; i < bytes / 8; ++i) words[i] = splitmix64(seed + i);
++    return out;
++}
++
++bool write_bytes(const std::string& path, const uint8_t* data, size_t bytes) {
++    std::FILE* f = basalt::platform::open_file_utf8(path, "wb");
++    if (!f) return false;
++    const bool ok = std::fwrite(data, 1, bytes, f) == bytes;
++    std::fclose(f);
++    return ok;
++}
++
++// Discrete-event simulation of N heterogeneous drives fed at fixed queue depth QD under JswqScheduler.
++struct SimResult {
++    std::vector<double> shares;
++    std::vector<double> est_bw;
++    double aggregate_bw_bps = 0.0;
++};
++
++SimResult simulate_jswq(const std::vector<double>& true_bw_bps, int qd, uint32_t slab_bytes, int total_reads,
++                        double jitter_frac) {
++    using basalt::platform::JswqScheduler;
++    const size_t nd = true_bw_bps.size();
++    JswqScheduler sched(nd);
++    std::vector<int> cands(nd);
++    for (size_t i = 0; i < nd; ++i) cands[i] = (int) i;
++
++    struct Ev {
++        double done_us;
++        int drive;
++        uint32_t len;
++        bool operator>(const Ev& o) const { return done_us > o.done_us; }
++    };
++    std::priority_queue<Ev, std::vector<Ev>, std::greater<Ev>> pq;
++    std::vector<double> drive_free_us(nd, 0.0);
++    double now = 0.0;
++    int issued = 0, completed = 0;
++    uint64_t rng = 0x123456789ABCDEF0ull;
++
++    auto issue_one = [&] {
++        const int d = sched.select(cands.data(), cands.size(), slab_bytes);
++        CHECK(d >= 0 && (size_t) d < nd);
++        sched.on_submit(d, slab_bytes, now);
++        rng = splitmix64(rng);
++        const double u = static_cast<double>(rng & 0xFFFFu) / 65535.0;
++        const double factor = 1.0 + jitter_frac * (2.0 * u - 1.0);
++        const double svc_us = (static_cast<double>(slab_bytes) / (true_bw_bps[(size_t) d] * factor)) * 1e6;
++        const double start_us = std::max(now, drive_free_us[(size_t) d]);
++        const double finish_us = start_us + svc_us;
++        drive_free_us[(size_t) d] = finish_us;
++        pq.push(Ev{finish_us, d, slab_bytes});
++        ++issued;
++    };
++
++    while (issued < std::min(qd, total_reads)) issue_one();
++    while (!pq.empty()) {
++        const Ev ev = pq.top();
++        pq.pop();
++        now = ev.done_us;
++        sched.on_complete(ev.drive, ev.len, ev.len, now, true);
++        ++completed;
++        if (issued < total_reads) issue_one();
++    }
++
++    SimResult res;
++    res.shares.resize(nd);
++    res.est_bw.resize(nd);
++    for (size_t i = 0; i < nd; ++i) {
++        const auto st = sched.stats((int) i);
++        res.shares[i] = static_cast<double>(st.reads) / static_cast<double>(completed);
++        res.est_bw[i] = st.bw_bps;
++    }
++    res.aggregate_bw_bps = (static_cast<double>(completed) * static_cast<double>(slab_bytes)) / (now * 1e-6);
++    return res;
++}
++
++void test_jswq_convergence() {
++    constexpr uint32_t kSlab = 4u << 20;
++    // Asymmetric 6.5 : 3.5 GB/s
++    {
++        const std::vector<double> bw = {6.5e9, 3.5e9};
++        const SimResult r = simulate_jswq(bw, 16, kSlab, 600, 0.0);
++        const double w0_star = bw[0] / (bw[0] + bw[1]);
++        CHECK(std::fabs(r.shares[0] - w0_star) < 0.03);
++        CHECK(r.aggregate_bw_bps > 0.96 * (bw[0] + bw[1]));
++    }
++    // 2:1 ratio with 10% jitter
++    {
++        const std::vector<double> bw = {6.0e9, 3.0e9};
++        const SimResult r = simulate_jswq(bw, 16, kSlab, 800, 0.10);
++        const double w0_star = bw[0] / (bw[0] + bw[1]);
++        CHECK(std::fabs(r.shares[0] - w0_star) < 0.04);
++        CHECK(r.aggregate_bw_bps > 0.95 * (bw[0] + bw[1]));
++    }
++    // 4:1 ratio across two drives
++    {
++        const std::vector<double> bw = {8.0e9, 2.0e9};
++        const SimResult r = simulate_jswq(bw, 16, kSlab, 800, 0.05);
++        const double w0_star = bw[0] / (bw[0] + bw[1]);
++        CHECK(std::fabs(r.shares[0] - w0_star) < 0.04);
++        CHECK(r.aggregate_bw_bps > 0.95 * (bw[0] + bw[1]));
++    }
++    // Three heterogeneous drives (4:2:1)
++    {
++        const std::vector<double> bw = {4.0e9, 2.0e9, 1.0e9};
++        const SimResult r = simulate_jswq(bw, 24, kSlab, 1000, 0.05);
++        const double sum = bw[0] + bw[1] + bw[2];
++        for (size_t i = 0; i < 3; ++i) CHECK(std::fabs(r.shares[i] - bw[i] / sum) < 0.04);
++        CHECK(r.aggregate_bw_bps > 0.94 * sum);
++    }
++}
++
++void test_single_and_multi_file_parity() {
++    using basalt::platform::Completion;
++    using basalt::platform::DirectFile;
++    using basalt::platform::DriveExtent;
++    using basalt::platform::DriveSpec;
++    using basalt::platform::MultiDirectFile;
++
++    constexpr size_t kChunk = 256u << 10;
++    constexpr size_t kChunks = 16;
++    constexpr size_t kTotal = kChunk * kChunks;  // 4 MiB
++
++    const std::string dir = basalt::platform::temp_dir();
++    const std::string tag = std::to_string(static_cast<unsigned long long>(basalt::platform::now_us()));
++    const std::string p_primary = dir + "/basalt_mdf_primary_" + tag + ".bin";
++    const std::string p_mirror = dir + "/basalt_mdf_mirror_" + tag + ".bin";
++    const std::string p_partial = dir + "/basalt_mdf_partial_" + tag + ".bin";
++    const std::string p_section = dir + "/basalt_mdf_section_" + tag + ".bin";
++
++    const std::vector<uint8_t> data = make_splitmix_bytes(kTotal, 42);
++    CHECK(write_bytes(p_primary, data.data(), data.size()));
++    CHECK(write_bytes(p_mirror, data.data(), data.size()));
++
++    // Build a partial extent sidecar holding only even chunks [0, 2, 4, ..., 14] packed contiguously.
++    std::vector<uint8_t> partial_bytes;
++    std::vector<DriveExtent> partial_extents;
++    partial_bytes.reserve(kTotal / 2);
++    for (size_t c = 0; c < kChunks; c += 2) {
++        const uint64_t logical_off = (uint64_t) c * kChunk;
++        const uint64_t local_off = partial_bytes.size();
++        partial_bytes.insert(partial_bytes.end(), data.begin() + (ptrdiff_t) logical_off,
++                             data.begin() + (ptrdiff_t) (logical_off + kChunk));
++        partial_extents.push_back(DriveExtent{logical_off, kChunk, local_off});
++    }
++    CHECK(write_bytes(p_partial, partial_bytes.data(), partial_bytes.size()));
++
++    // 1. Single-drive passthrough
++    {
++        MultiDirectFile single;
++        std::string err;
++        CHECK(single.open_single(p_primary, err, 2, false));
++        CHECK(single.is_open());
++        CHECK(!single.is_multi());
++        CHECK(single.drive_count() == 1);
++        CHECK(single.size() == kTotal);
++
++        uint8_t* buf = static_cast<uint8_t*>(DirectFile::alloc_aligned(kChunk));
++        CHECK(buf != nullptr);
++        CHECK(single.submit(kChunk * 3, buf, kChunk, 77, err));
++        Completion c{};
++        CHECK(single.wait(&c, 1, 5000) == 1);
++        CHECK(c.ok && c.tag == 77 && c.bytes == kChunk);
++        CHECK(std::memcmp(buf, data.data() + kChunk * 3, kChunk) == 0);
++        DirectFile::free_aligned(buf);
++        single.close();
++    }
++
++    // 2. Multi-drive full mirror + partial extent sidecar bit-exact parity
++    {
++        DriveSpec d0;
++        d0.path = p_primary;
++        d0.workers = 2;
++        d0.full_coverage = true;
++
++        DriveSpec d1;
++        d1.path = p_mirror;
++        d1.workers = 2;
++        d1.full_coverage = true;
++
++        DriveSpec d2;
++        d2.path = p_partial;
++        d2.workers = 2;
++        d2.full_coverage = false;
++        d2.extents = partial_extents;
++
++        MultiDirectFile pool;
++        std::string err;
++        CHECK(pool.open({d0, d1, d2}, err));
++        CHECK(pool.is_open());
++        CHECK(pool.is_multi());
++        CHECK(pool.drive_count() == 3);
++
++        constexpr int kSlots = 8;
++        std::vector<uint8_t*> bufs(kSlots, nullptr);
++        for (int s = 0; s < kSlots; ++s) {
++            bufs[s] = static_cast<uint8_t*>(DirectFile::alloc_aligned(kChunk));
++            CHECK(bufs[s] != nullptr);
++        }
++
++        for (int round = 0; round < 4; ++round) {
++            int in_flight = 0;
++            size_t next_chunk = 0;
++            size_t slot_chunk[kSlots] = {};
++            for (int s = 0; s < kSlots && next_chunk < kChunks; ++s) {
++                const size_t ch = next_chunk++;
++                std::memset(bufs[s], 0xA5, kChunk);
++                CHECK(pool.submit((uint64_t) ch * kChunk, bufs[s], kChunk, (uint64_t) s, err));
++                slot_chunk[s] = ch;
++                ++in_flight;
++            }
++            while (in_flight > 0) {
++                Completion done[kSlots];
++                const int n = pool.wait(done, kSlots, 5000);
++                CHECK(n > 0);
++                for (int i = 0; i < n; ++i) {
++                    CHECK(done[i].ok && done[i].bytes == kChunk);
++                    const int s = (int) done[i].tag;
++                    const size_t ch = slot_chunk[s];
++                    const uint64_t got_hash = fnv1a_pages(bufs[s], kChunk);
++                    const uint64_t want_hash = fnv1a_pages(data.data() + ch * kChunk, kChunk);
++                    CHECK(got_hash == want_hash);
++                    CHECK(std::memcmp(bufs[s], data.data() + ch * kChunk, kChunk) == 0);
++                    --in_flight;
++                    if (next_chunk < kChunks) {
++                        const size_t nch = next_chunk++;
++                        std::memset(bufs[s], 0x5A, kChunk);
++                        CHECK(pool.submit((uint64_t) nch * kChunk, bufs[s], kChunk, (uint64_t) s, err));
++                        slot_chunk[s] = nch;
++                        ++in_flight;
++                    }
++                }
++            }
++        }
++
++        const auto st = pool.drive_stats();
++        CHECK(st.size() == 3);
++        uint64_t total_reads = 0;
++        for (const auto& ds : st) total_reads += ds.reads;
++        CHECK(total_reads == kChunks * 4);
++        // Every drive should have served work under JSWQ.
++        CHECK(st[0].reads > 0 && st[1].reads > 0 && st[2].reads > 0);
++        CHECK(pool.effective_bw_bps() > 0.0);
++
++        // Unaligned request refused cleanly
++        CHECK(!pool.submit(123, bufs[0], kChunk, 1, err));
++        CHECK(!pool.submit(0, bufs[0], 100, 1, err));
++
++        // Wake delivers WAKE_TAG
++        pool.wake();
++        Completion w{};
++        CHECK(pool.wait(&w, 1, 2000) == 1 && w.tag == MultiDirectFile::WAKE_TAG);
++
++        for (uint8_t* b : bufs) DirectFile::free_aligned(b);
++        pool.close();
++    }
++
++    // 3. Section-only secondary mirror: reads past section boundary must fall back to primary cleanly.
++    {
++        constexpr size_t kSecOff = kChunk * 2;
++        constexpr size_t kSecLen = kChunk * 3 - 4096;  // intentionally ends 1 page short of chunk 5
++        CHECK(write_bytes(p_section, data.data() + kSecOff, kSecLen));
++
++        DriveSpec d0;
++        d0.path = p_primary;
++        d0.workers = 2;
++        d0.full_coverage = true;
++
++        DriveSpec d_sec;
++        d_sec.path = p_section;
++        d_sec.workers = 2;
++        d_sec.full_coverage = true;
++        d_sec.logical_base = kSecOff;
++        d_sec.local_base = 0;
++        d_sec.coverage_bytes = kSecLen;
++
++        MultiDirectFile pool;
++        std::string err;
++        CHECK(pool.open({d0, d_sec}, err));
++
++        uint8_t* buf = static_cast<uint8_t*>(DirectFile::alloc_aligned(kChunk));
++        CHECK(buf != nullptr);
++        // Straddles the end of the secondary section (covers [kChunk*4, kChunk*5) while secondary ends at kChunk*5 - 4096).
++        CHECK(pool.submit(kChunk * 4, buf, kChunk, 99, err));
++        Completion c{};
++        CHECK(pool.wait(&c, 1, 5000) == 1);
++        CHECK(c.ok && c.tag == 99 && c.bytes == kChunk);
++        CHECK(std::memcmp(buf, data.data() + kChunk * 4, kChunk) == 0);
++        // Inside section should work across both drives.
++        CHECK(pool.submit(kChunk * 2, buf, kChunk, 100, err));
++        CHECK(pool.wait(&c, 1, 5000) == 1);
++        CHECK(c.ok && c.tag == 100 && c.bytes == kChunk);
++        CHECK(std::memcmp(buf, data.data() + kChunk * 2, kChunk) == 0);
++        DirectFile::free_aligned(buf);
++        pool.close();
++    }
++
++    // 4. Error paths: missing file, unaligned extent, unsorted extents, out-of-bounds extent
++    {
++        MultiDirectFile bad;
++        std::string err;
++        DriveSpec missing;
++        missing.path = dir + "/does_not_exist_mdf_" + tag + ".bin";
++        CHECK(!bad.open({missing}, err));
++        CHECK(!bad.is_open());
++
++        DriveSpec d0;
++        d0.path = p_primary;
++        DriveSpec d_unaligned;
++        d_unaligned.path = p_partial;
++        d_unaligned.full_coverage = false;
++        d_unaligned.extents = {DriveExtent{100, 4096, 0}};
++        CHECK(!bad.open({d0, d_unaligned}, err));
++
++        DriveSpec d_unsorted;
++        d_unsorted.path = p_partial;
++        d_unsorted.full_coverage = false;
++        d_unsorted.extents = {DriveExtent{8192, 4096, 0}, DriveExtent{4096, 4096, 4096}};
++        CHECK(!bad.open({d0, d_unsorted}, err));
++
++        DriveSpec d_oob;
++        d_oob.path = p_partial;
++        d_oob.full_coverage = false;
++        d_oob.extents = {DriveExtent{0, 4096, partial_bytes.size()}};
++        CHECK(!bad.open({d0, d_oob}, err));
++    }
++
++    basalt::platform::remove_file(p_primary);
++    basalt::platform::remove_file(p_mirror);
++    basalt::platform::remove_file(p_partial);
++    basalt::platform::remove_file(p_section);
++}
++
++}  // namespace
++
++int main() {
++    test_jswq_convergence();
++    test_single_and_multi_file_parity();
++    if (g_fail) return 1;
++    std::printf("platform_multi_direct_file_test: ok\n");
++    return 0;
++}
+-- 
+2.53.0
+

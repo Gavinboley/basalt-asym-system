@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.tmp
+*.part
+*.out
+*.exe
+build/
+.pytest_cache/
+probe.json
+basalt_config.generated.json

@@ -1,0 +1,1093 @@
+From 79fa268028cf95ed330986325fb0a0252a22f206 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:08:43 -0600
+Subject: [PATCH 2/4] core: add sidecar validation, multi-drive FileReads, and
+ prefetch budget
+
+---
+ cmake/platform.cmake                    |   8 +-
+ cmake/tests_host.cmake                  |  14 +-
+ include/basalt/core/file_reads.hpp      |  11 +-
+ include/basalt/core/model_file.hpp      |   1 +
+ include/basalt/core/prefetch_budget.hpp |  97 +++++++++
+ include/basalt/core/sidecar.hpp         |  76 +++++++
+ src/core/file_reads.cpp                 |  54 ++++-
+ src/core/model_file.cpp                 |   1 +
+ src/core/sidecar.cpp                    | 273 ++++++++++++++++++++++++
+ tests/core/asym_sidecar_test.cpp        | 220 +++++++++++++++++++
+ tests/core/file_reads_test.cpp          |  82 +++++++
+ tests/core/prefetch_budget_test.cpp     |  72 +++++++
+ 12 files changed, 902 insertions(+), 7 deletions(-)
+ create mode 100644 include/basalt/core/prefetch_budget.hpp
+ create mode 100644 include/basalt/core/sidecar.hpp
+ create mode 100644 src/core/sidecar.cpp
+ create mode 100644 tests/core/asym_sidecar_test.cpp
+ create mode 100644 tests/core/prefetch_budget_test.cpp
+
+diff --git a/cmake/platform.cmake b/cmake/platform.cmake
+index 561c362b4..5ce557a7c 100644
+--- a/cmake/platform.cmake
++++ b/cmake/platform.cmake
+@@ -77,9 +77,11 @@ if(WIN32)
+   target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
+ endif()
+ 
+-# The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
+-# place, link the one copy.
+-add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp)
++# The .basalt reader and sidecar resolvers (host-only like `platform`): the engine's `core` and the vision programs,
++# which open a section in place, link the one copy.
++add_library(model_file STATIC
++  ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp
++  ${BASALT_CMAKE_ROOT}/src/core/sidecar.cpp)
+ target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
+ target_link_libraries(model_file PUBLIC platform warnings)
+ 
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 8adc0509f..18c637b11 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -188,12 +188,24 @@ target_include_directories(peer_balance_test PRIVATE include)
+ target_link_libraries(peer_balance_test PRIVATE warnings)
+ basalt_embed_manifest(peer_balance_test)
+ basalt_cpu_test(NAME peer_balance_test COMMAND peer_balance_test)
+-add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
++add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp src/core/sidecar.cpp)
+ target_include_directories(file_reads_test PRIVATE include)
+ target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+ target_link_libraries(file_reads_test PRIVATE platform Threads::Threads)
+ basalt_embed_manifest(file_reads_test)
+ basalt_cpu_test(NAME file_reads_test COMMAND file_reads_test)
++add_executable(asym_sidecar_test tests/core/asym_sidecar_test.cpp src/core/sidecar.cpp)
++target_include_directories(asym_sidecar_test PRIVATE include)
++target_link_libraries(asym_sidecar_test PRIVATE platform warnings)
++basalt_embed_manifest(asym_sidecar_test)
++basalt_cpu_test(NAME asym_sidecar_test COMMAND asym_sidecar_test)
++set_tests_properties(asym_sidecar_test PROPERTIES TIMEOUT 60)
++add_executable(prefetch_budget_test tests/core/prefetch_budget_test.cpp)
++target_include_directories(prefetch_budget_test PRIVATE include)
++target_link_libraries(prefetch_budget_test PRIVATE warnings)
++basalt_embed_manifest(prefetch_budget_test)
++basalt_cpu_test(NAME prefetch_budget_test COMMAND prefetch_budget_test)
++set_tests_properties(prefetch_budget_test PROPERTIES TIMEOUT 60)
+ # the shared expert tier on a synthetic pack: slots follow a routing stream with an admission threshold (needs a GPU)
+ add_executable(expert_tier_test tests/core/expert_tier_test.cpp)
+ target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})
+diff --git a/include/basalt/core/file_reads.hpp b/include/basalt/core/file_reads.hpp
+index 7f937e23c..4c5abf1fe 100644
+--- a/include/basalt/core/file_reads.hpp
++++ b/include/basalt/core/file_reads.hpp
+@@ -7,7 +7,7 @@
+ // system that refuses unbuffered reads is read through the file cache instead.
+ #pragma once
+ 
+-#include "basalt/platform/direct_file.hpp"
++#include "basalt/platform/multi_direct_file.hpp"
+ 
+ #include <atomic>
+ #include <condition_variable>
+@@ -41,10 +41,17 @@ public:
+     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
+     /// tier whose RAM is sized to what the machine has left.
+     bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true);
++    /// Opens `path` together with validated secondary expert-spill sidecars (`spill_paths`), dispatching unbuffered reads
++    /// across all covering drives via JSWQ. Fails fast when any configured sidecar is invalid or unreadable.
++    bool open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
++              uint64_t section_bytes, const uint8_t* section_sha256, std::string& err, bool mapped_elsewhere = true);
+     bool is_open() const { return thread_.joinable(); }
+     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
+     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
+     bool unbuffered() const { return direct_.bypasses_cache(); }
++    size_t drive_count() const { return direct_.drive_count(); }
++    double effective_bw_bps() const { return direct_.effective_bw_bps(); }
++    std::vector<platform::DriveStats> drive_stats() const { return direct_.drive_stats(); }
+ 
+     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
+     /// A caller may consume a destination earlier once its state is Ready (acquire).
+@@ -70,7 +77,7 @@ private:
+     bool read_buffered(const std::vector<Blob>& blobs);
+     void complete(const Blob& blob, bool ok);
+ 
+-    platform::DirectFile direct_;
++    platform::MultiDirectFile direct_;
+     int fd_ = -1;
+     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+     std::vector<Piece> pieces_;
+diff --git a/include/basalt/core/model_file.hpp b/include/basalt/core/model_file.hpp
+index 5231d0924..25bbdb49b 100644
+--- a/include/basalt/core/model_file.hpp
++++ b/include/basalt/core/model_file.hpp
+@@ -91,6 +91,7 @@ public:
+         uint64_t offset = 0;
+         uint64_t bytes = 0;
+         std::string path;   ///< the part file that holds it; `offset` is inside that file
++        uint8_t sha256[32] = {};
+     };
+ 
+     /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and
+diff --git a/include/basalt/core/prefetch_budget.hpp b/include/basalt/core/prefetch_budget.hpp
+new file mode 100644
+index 000000000..c811c3bf7
+--- /dev/null
++++ b/include/basalt/core/prefetch_budget.hpp
+@@ -0,0 +1,97 @@
++// include/basalt/core/prefetch_budget.hpp - compute-shadow-bounded speculative prefetch controller.
++//
++// Speculative lookahead prefetching of MoE expert slabs only wins when extra speculative reads fit inside the
++// compute shadow of the current layer (t_comp) or exceed the breakeven predictor accuracy:
++//
++//     k_budget = floor((t_comp * B_eff) / slab_bytes)
++//     h*       = max(0, 1 - (t_comp * B_eff) / (k_spec * slab_bytes))
++//
++// Clamping speculative issue width to k_budget guarantees h* = 0 (strict non-regression regardless of hit rate)
++// while capturing any hit that lands behind the compute shadow. Self-calibrates via EMA over measured layer
++// compute times and effective read bandwidth.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace basalt::core {
++
++/// Maximum speculative slabs that fit cleanly within one layer's compute shadow and available queue headroom.
++inline int compute_prefetch_budget(double compute_us, double effective_bw_bps, uint64_t slab_bytes, int max_misses,
++                                   int idle_slots, double min_confidence = 0.0, double predicted_confidence = 1.0) {
++    if (!std::isfinite(compute_us) || !std::isfinite(effective_bw_bps) || !std::isfinite(min_confidence) ||
++        !std::isfinite(predicted_confidence)) {
++        return 0;
++    }
++    if (compute_us <= 0.0 || effective_bw_bps <= 0.0 || slab_bytes == 0 || max_misses <= 0 || idle_slots <= 0) {
++        return 0;
++    }
++    if (predicted_confidence < min_confidence) return 0;
++
++    const double shadow_bytes = (compute_us * 1e-6) * effective_bw_bps;
++    const double raw = std::floor(shadow_bytes / static_cast<double>(slab_bytes));
++    const int cap = std::min(max_misses, idle_slots);
++    if (raw <= 0.0) return 0;
++    if (raw >= static_cast<double>(cap)) return cap;
++    return static_cast<int>(raw);
++}
++
++/// Breakeven predictor hit rate h* in [0, 1] required for `k_spec` speculative slabs not to regress throughput.
++/// Returns 0.0 when `k_spec` fits completely inside the compute shadow (`k_spec <= k_budget`).
++inline double prefetch_breakeven_hit_rate(int k_spec, double compute_us, double effective_bw_bps,
++                                          uint64_t slab_bytes) {
++    if (k_spec <= 0 || slab_bytes == 0 || !std::isfinite(compute_us) || !std::isfinite(effective_bw_bps) ||
++        effective_bw_bps <= 0.0) {
++        return 1.0;
++    }
++    if (compute_us <= 0.0) return 1.0;
++    const double shadow_bytes = (compute_us * 1e-6) * effective_bw_bps;
++    const double spec_bytes = static_cast<double>(k_spec) * static_cast<double>(slab_bytes);
++    const double h = 1.0 - (shadow_bytes / spec_bytes);
++    return std::clamp(h, 0.0, 1.0);
++}
++
++/// Self-calibrating EMA tracker for per-layer compute shadow and effective storage bandwidth.
++class PrefetchBudgetTracker {
++public:
++    static constexpr double kAlpha = 0.20;
++
++    void reset() {
++        compute_us_ = 0.0;
++        bw_bps_ = 0.0;
++        compute_samples_ = 0;
++        bw_samples_ = 0;
++    }
++
++    void observe_compute_us(double us) {
++        if (!std::isfinite(us) || us <= 0.0) return;
++        compute_us_ = compute_samples_ == 0 ? us : (1.0 - kAlpha) * compute_us_ + kAlpha * us;
++        ++compute_samples_;
++    }
++
++    void observe_bw_bps(double bw_bps) {
++        if (!std::isfinite(bw_bps) || bw_bps <= 0.0) return;
++        bw_bps_ = bw_samples_ == 0 ? bw_bps : (1.0 - kAlpha) * bw_bps_ + kAlpha * bw_bps;
++        ++bw_samples_;
++    }
++
++    double compute_us() const { return compute_us_; }
++    double bw_bps() const { return bw_bps_; }
++    uint64_t compute_samples() const { return compute_samples_; }
++
++    int budget(double live_bw_bps, uint64_t slab_bytes, int max_misses, int idle_slots, double min_confidence = 0.0,
++               double predicted_confidence = 1.0) const {
++        const double bw = (std::isfinite(live_bw_bps) && live_bw_bps > 0.0) ? live_bw_bps : bw_bps_;
++        return compute_prefetch_budget(compute_us_, bw, slab_bytes, max_misses, idle_slots, min_confidence,
++                                       predicted_confidence);
++    }
++
++private:
++    double compute_us_ = 0.0;
++    double bw_bps_ = 0.0;
++    uint64_t compute_samples_ = 0;
++    uint64_t bw_samples_ = 0;
++};
++
++}  // namespace basalt::core
+diff --git a/include/basalt/core/sidecar.hpp b/include/basalt/core/sidecar.hpp
+new file mode 100644
+index 000000000..81d2a3734
+--- /dev/null
++++ b/include/basalt/core/sidecar.hpp
+@@ -0,0 +1,76 @@
++// include/basalt/core/sidecar.hpp - validated sidecar descriptors for PLE/Engram isolation and expert spill.
++//
++// Two small, sector-aligned little-endian container formats let a user place an extracted PLE/Engram table or a
++// partial/full expert-section copy on a separate NVMe drive without modifying the source .basalt pack:
++//
++//   1. PLE/Engram sidecar ("BASALTPL", version 1):
++//        PleSidecarHeader (80 bytes), zero-padded to 4096-aligned `data_offset`, followed by `n_rows * row_bytes`
++//        raw table bytes. A headerless raw file whose exact byte length matches `n_rows * row_bytes` is also accepted.
++//
++//   2. Expert-spill sidecar ("BASALTXS", version 1):
++//        ExpertSidecarHeader (64 bytes), followed immediately by `n_extents` sorted non-overlapping
++//        ExpertSidecarExtent records (24 bytes each), zero-padded to 4096-aligned `data_offset`, followed by extent
++//        payloads. A headerless full-pack mirror (exact primary file size) or raw experts-section mirror (exact
++//        section size) is also accepted.
++#pragma once
++
++#include "basalt/platform/multi_direct_file.hpp"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace basalt::core {
++
++constexpr uint32_t kSidecarVersion = 1;
++constexpr uint64_t kSidecarAlign = 4096;
++constexpr uint32_t kMaxSidecarExtents = 65536;
++
++constexpr char kPleSidecarMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'P', 'L'};
++constexpr char kExpertSidecarMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'X', 'S'};
++
++struct PleSidecarHeader {
++    char magic[8];
++    uint32_t version;
++    uint32_t reserved;
++    uint64_t row_bytes;
++    uint64_t n_rows;
++    uint64_t data_offset;
++    uint64_t data_bytes;
++    uint8_t sha256[32];
++};
++static_assert(sizeof(PleSidecarHeader) == 80);
++
++struct ExpertSidecarHeader {
++    char magic[8];
++    uint32_t version;
++    uint32_t n_extents;
++    uint64_t source_bytes;
++    uint64_t data_offset;
++    uint8_t section_sha256[32];
++};
++static_assert(sizeof(ExpertSidecarHeader) == 64);
++
++struct ExpertSidecarExtent {
++    uint64_t section_offset;
++    uint64_t length;
++    uint64_t local_offset;
++};
++static_assert(sizeof(ExpertSidecarExtent) == 24);
++
++/// Validates a PLE/Engram sidecar file against expected row geometry (and optional 32-byte SHA-256).
++/// On success, sets `out_data_offset` to the 4096-aligned byte offset of row 0 in `path`.
++bool resolve_ple_sidecar(const std::string& path, uint64_t expected_n_rows, uint64_t expected_row_bytes,
++                         const uint8_t* expected_sha256, uint64_t& out_data_offset, std::string& err);
++
++/// Validates an expert-spill sidecar file against the primary pack and `experts` section geometry.
++/// On success, populates `out_spec` for attachment to platform::MultiDirectFile.
++bool resolve_expert_sidecar(const std::string& path, uint64_t primary_file_bytes, uint64_t section_offset,
++                            uint64_t section_bytes, const uint8_t* expected_section_sha256,
++                            platform::DriveSpec& out_spec, std::string& err);
++
++/// Splits a comma-separated list of file paths, trimming surrounding ASCII whitespace.
++/// Empty `raw` yields an empty `out` and returns true. Blank items or duplicates fail with `err`.
++bool parse_path_list(const std::string& raw, std::vector<std::string>& out, std::string& err);
++
++}  // namespace basalt::core
+diff --git a/src/core/file_reads.cpp b/src/core/file_reads.cpp
+index cd0ab32d0..cf8361d62 100644
+--- a/src/core/file_reads.cpp
++++ b/src/core/file_reads.cpp
+@@ -1,6 +1,7 @@
+ // src/core/file_reads.cpp - expert blobs read from the pack into RAM places, off the caller's thread.
+ #include "basalt/core/file_reads.hpp"
+ 
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "basalt/platform/memory.hpp"
+@@ -35,11 +36,59 @@ FileReads::~FileReads() {
+ }
+ 
+ bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
++    return open(path, fd, {}, 0, 0, nullptr, err, mapped_elsewhere);
++}
++
++bool FileReads::open(const std::string& path, int fd, const std::vector<std::string>& spill_paths,
++                     uint64_t section_offset, uint64_t section_bytes, const uint8_t* section_sha256, std::string& err,
++                     bool mapped_elsewhere) {
+     fd_ = fd;
+     std::string why;
+-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
++    bool direct_ok = false;
++    if (spill_paths.empty()) {
++        direct_ok = direct_.open_single(path, why, kReaders, mapped_elsewhere);
++    } else {
++        uint64_t primary_bytes = 0;
++        if (!platform::file_size(path, primary_bytes)) {
++            err = "cannot stat primary model pack: " + path;
++            return false;
++        }
++        std::vector<platform::DriveSpec> specs;
++        specs.reserve(1 + spill_paths.size());
++        platform::DriveSpec primary;
++        primary.path = path;
++        primary.workers = kReaders;
++        primary.mapped_elsewhere = mapped_elsewhere;
++        primary.full_coverage = true;
++        specs.push_back(std::move(primary));
++
++        for (const std::string& sp : spill_paths) {
++            if (sp == path) {
++                err = "expert spill sidecar duplicates primary pack path: " + sp;
++                return false;
++            }
++            platform::DriveSpec ds;
++            if (!resolve_expert_sidecar(sp, primary_bytes, section_offset, section_bytes, section_sha256, ds, err)) {
++                return false;
++            }
++            ds.workers = kReaders;
++            ds.mapped_elsewhere = false;
++            specs.push_back(std::move(ds));
++        }
++        direct_ok = direct_.open(specs, why);
++        if (!direct_ok) {
++            err = "cannot open multi-drive expert spill reader: " + why;
++            return false;
++        }
++        if (direct_.drive_count() > 1) {
++            basalt::log::info("basalt", "expert spill: %zu backing files active via JSWQ", direct_.drive_count());
++        }
++    }
++
++    if (direct_ok) {
+         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+         if (stage_ == nullptr) {
++            direct_.close();
+             err = "cannot allocate the file read buffers";
+             return false;
+         }
+@@ -49,6 +98,9 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
+     try {
+         thread_ = std::thread([this] { run(); });
+     } catch (const std::exception& e) {
++        direct_.close();
++        platform::free_aligned(stage_);
++        stage_ = nullptr;
+         err = std::string("cannot start the file read thread: ") + e.what();
+         return false;
+     }
+diff --git a/src/core/model_file.cpp b/src/core/model_file.cpp
+index 56c567b55..d61762151 100644
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -412,6 +412,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
+         s.name.assign(e.name, strnlen(e.name, sizeof e.name));
+         s.offset = e.offset;
+         s.bytes = e.bytes;
++        std::memcpy(s.sha256, e.sha256, sizeof s.sha256);
+         if (e.part >= n_parts) { err = path + ": section '" + s.name + "' names a part the pack does not have"; return false; }
+         s.path = part_paths_[e.part];
+         const uint64_t fb = part_bytes[e.part];
+diff --git a/src/core/sidecar.cpp b/src/core/sidecar.cpp
+new file mode 100644
+index 000000000..59243cb74
+--- /dev/null
++++ b/src/core/sidecar.cpp
+@@ -0,0 +1,273 @@
++// src/core/sidecar.cpp - validated sidecar resolution for PLE/Engram isolation and expert spill.
++#include "basalt/core/sidecar.hpp"
++
++#include "basalt/platform/file.hpp"
++
++#include <cstring>
++#include <limits>
++#include <unordered_set>
++
++namespace basalt::core {
++namespace {
++
++bool is_nonzero_digest(const uint8_t* d) {
++    if (d == nullptr) return false;
++    for (int i = 0; i < 32; ++i) {
++        if (d[i] != 0) return true;
++    }
++    return false;
++}
++
++bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
++    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
++    out = a * b;
++    return true;
++}
++
++std::string trim_ascii(const std::string& s) {
++    size_t lo = 0, hi = s.size();
++    while (lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n')) ++lo;
++    while (hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\r' || s[hi - 1] == '\n')) --hi;
++    return s.substr(lo, hi - lo);
++}
++
++}  // namespace
++
++bool resolve_ple_sidecar(const std::string& path, uint64_t expected_n_rows, uint64_t expected_row_bytes,
++                         const uint8_t* expected_sha256, uint64_t& out_data_offset, std::string& err) {
++    out_data_offset = 0;
++    if (path.empty()) {
++        err = "ple sidecar path is empty";
++        return false;
++    }
++    uint64_t expected_bytes = 0;
++    if (expected_n_rows == 0 || expected_row_bytes == 0 ||
++        !mul_u64_checked(expected_n_rows, expected_row_bytes, expected_bytes)) {
++        err = "invalid expected PLE table geometry";
++        return false;
++    }
++    uint64_t fsz = 0;
++    if (!platform::file_size(path, fsz)) {
++        err = "cannot open PLE sidecar: " + path;
++        return false;
++    }
++    if (fsz == 0) {
++        err = "PLE sidecar is empty: " + path;
++        return false;
++    }
++
++    if (fsz >= sizeof(PleSidecarHeader)) {
++        PleSidecarHeader h{};
++        const int fd = platform::open_fd_utf8(path);
++        if (fd < 0) {
++            err = "cannot open PLE sidecar: " + path;
++            return false;
++        }
++        const bool ok_read = platform::pread_all(fd, &h, sizeof h, 0);
++        platform::close_fd(fd);
++        if (!ok_read) {
++            err = "cannot read PLE sidecar header: " + path;
++            return false;
++        }
++        if (std::memcmp(h.magic, kPleSidecarMagic, sizeof kPleSidecarMagic) == 0) {
++            if (h.version != kSidecarVersion || h.reserved != 0) {
++                err = "unsupported PLE sidecar version in " + path;
++                return false;
++            }
++            if (h.data_offset < kSidecarAlign || (h.data_offset % kSidecarAlign) != 0) {
++                err = "PLE sidecar data_offset is not 4096-byte aligned: " + path;
++                return false;
++            }
++            if (h.row_bytes != expected_row_bytes || h.n_rows != expected_n_rows || h.data_bytes != expected_bytes) {
++                err = "PLE sidecar geometry mismatch in " + path + " (got " + std::to_string(h.n_rows) + "x" +
++                      std::to_string(h.row_bytes) + ", expected " + std::to_string(expected_n_rows) + "x" +
++                      std::to_string(expected_row_bytes) + ")";
++                return false;
++            }
++            if (h.data_offset > fsz || h.data_bytes > fsz - h.data_offset) {
++                err = "PLE sidecar is truncated: " + path;
++                return false;
++            }
++            if (is_nonzero_digest(expected_sha256) && is_nonzero_digest(h.sha256) &&
++                std::memcmp(h.sha256, expected_sha256, 32) != 0) {
++                err = "PLE sidecar SHA-256 does not match the model pack: " + path;
++                return false;
++            }
++            out_data_offset = h.data_offset;
++            return true;
++        }
++    }
++
++    if (fsz == expected_bytes) {
++        out_data_offset = 0;
++        return true;
++    }
++    err = "PLE sidecar size mismatch in " + path + " (got " + std::to_string(fsz) + " bytes, expected " +
++          std::to_string(expected_bytes) + " bytes raw or a BASALTPL headered sidecar)";
++    return false;
++}
++
++bool resolve_expert_sidecar(const std::string& path, uint64_t primary_file_bytes, uint64_t section_offset,
++                            uint64_t section_bytes, const uint8_t* expected_section_sha256,
++                            platform::DriveSpec& out_spec, std::string& err) {
++    out_spec = platform::DriveSpec{};
++    if (path.empty()) {
++        err = "expert spill sidecar path is empty";
++        return false;
++    }
++    uint64_t fsz = 0;
++    if (!platform::file_size(path, fsz)) {
++        err = "cannot open expert spill sidecar: " + path;
++        return false;
++    }
++    if (fsz == 0) {
++        err = "expert spill sidecar is empty: " + path;
++        return false;
++    }
++
++    if (fsz >= sizeof(ExpertSidecarHeader)) {
++        const int fd = platform::open_fd_utf8(path);
++        if (fd < 0) {
++            err = "cannot open expert spill sidecar: " + path;
++            return false;
++        }
++        ExpertSidecarHeader h{};
++        const bool ok_head = platform::pread_all(fd, &h, sizeof h, 0);
++        if (!ok_head) {
++            platform::close_fd(fd);
++            err = "cannot read expert spill sidecar header: " + path;
++            return false;
++        }
++        if (std::memcmp(h.magic, kExpertSidecarMagic, sizeof kExpertSidecarMagic) == 0) {
++            if (h.version != kSidecarVersion) {
++                platform::close_fd(fd);
++                err = "unsupported expert spill sidecar version in " + path;
++                return false;
++            }
++            if (h.n_extents == 0 || h.n_extents > kMaxSidecarExtents) {
++                platform::close_fd(fd);
++                err = "invalid extent count in expert spill sidecar: " + path;
++                return false;
++            }
++            if (h.data_offset < kSidecarAlign || (h.data_offset % kSidecarAlign) != 0 || h.data_offset > fsz) {
++                platform::close_fd(fd);
++                err = "expert spill sidecar data_offset is invalid or unaligned: " + path;
++                return false;
++            }
++            const uint64_t table_bytes = (uint64_t) h.n_extents * sizeof(ExpertSidecarExtent);
++            if (sizeof(ExpertSidecarHeader) + table_bytes > h.data_offset) {
++                platform::close_fd(fd);
++                err = "expert spill sidecar extent table overflows data_offset: " + path;
++                return false;
++            }
++            if (section_bytes > 0 && h.source_bytes != section_bytes) {
++                platform::close_fd(fd);
++                err = "expert spill sidecar section size mismatch in " + path + " (got " +
++                      std::to_string(h.source_bytes) + ", expected " + std::to_string(section_bytes) + ")";
++                return false;
++            }
++            if (is_nonzero_digest(expected_section_sha256) && is_nonzero_digest(h.section_sha256) &&
++                std::memcmp(h.section_sha256, expected_section_sha256, 32) != 0) {
++                platform::close_fd(fd);
++                err = "expert spill sidecar SHA-256 does not match the model pack: " + path;
++                return false;
++            }
++            if ((section_offset % kSidecarAlign) != 0) {
++                platform::close_fd(fd);
++                err = "primary experts section offset is not 4096-byte aligned";
++                return false;
++            }
++            std::vector<ExpertSidecarExtent> raw_extents(h.n_extents);
++            const bool ok_tbl = platform::pread_all(fd, raw_extents.data(), table_bytes, sizeof(ExpertSidecarHeader));
++            platform::close_fd(fd);
++            if (!ok_tbl) {
++                err = "cannot read expert spill sidecar extent table: " + path;
++                return false;
++            }
++            out_spec.path = path;
++            out_spec.full_coverage = false;
++            out_spec.extents.reserve(h.n_extents);
++            uint64_t prev_sec_end = 0;
++            for (size_t i = 0; i < raw_extents.size(); ++i) {
++                const ExpertSidecarExtent& e = raw_extents[i];
++                if (e.length == 0 || (e.section_offset % kSidecarAlign) != 0 || (e.length % kSidecarAlign) != 0 ||
++                    (e.local_offset % kSidecarAlign) != 0) {
++                    err = "expert spill sidecar extent is not 4096-byte aligned: " + path;
++                    return false;
++                }
++                if (e.section_offset > UINT64_MAX - e.length || e.local_offset < h.data_offset ||
++                    e.local_offset > fsz || e.length > fsz - e.local_offset) {
++                    err = "expert spill sidecar extent lies past end of file: " + path;
++                    return false;
++                }
++                if (section_bytes > 0 && (e.section_offset > section_bytes || e.length > section_bytes - e.section_offset)) {
++                    err = "expert spill sidecar extent lies past end of experts section: " + path;
++                    return false;
++                }
++                if (i > 0 && e.section_offset < prev_sec_end) {
++                    err = "expert spill sidecar extents are not sorted and disjoint: " + path;
++                    return false;
++                }
++                if (section_offset > UINT64_MAX - e.section_offset) {
++                    err = "expert spill sidecar logical offset overflows: " + path;
++                    return false;
++                }
++                prev_sec_end = e.section_offset + e.length;
++                out_spec.extents.push_back(
++                    platform::DriveExtent{section_offset + e.section_offset, e.length, e.local_offset});
++            }
++            return true;
++        }
++        platform::close_fd(fd);
++    }
++
++    // Headerless fallback: exact full-pack mirror or exact experts-section mirror.
++    if (primary_file_bytes > 0 && fsz == primary_file_bytes) {
++        out_spec.path = path;
++        out_spec.full_coverage = true;
++        out_spec.logical_base = 0;
++        out_spec.local_base = 0;
++        out_spec.coverage_bytes = primary_file_bytes;
++        return true;
++    }
++    if (section_bytes > 0 && fsz == section_bytes && (section_offset % kSidecarAlign) == 0) {
++        out_spec.path = path;
++        out_spec.full_coverage = true;
++        out_spec.logical_base = section_offset;
++        out_spec.local_base = 0;
++        out_spec.coverage_bytes = section_bytes;
++        return true;
++    }
++    err = "expert spill sidecar size mismatch in " + path + " (got " + std::to_string(fsz) +
++          " bytes; expected a BASALTXS sidecar, a full pack mirror of " + std::to_string(primary_file_bytes) +
++          " bytes, or an experts section mirror of " + std::to_string(section_bytes) + " bytes)";
++    return false;
++}
++
++bool parse_path_list(const std::string& raw, std::vector<std::string>& out, std::string& err) {
++    out.clear();
++    if (raw.empty()) return true;
++    std::unordered_set<std::string> seen;
++    size_t pos = 0;
++    while (pos <= raw.size()) {
++        const size_t comma = raw.find(',', pos);
++        const std::string item =
++            trim_ascii(comma == std::string::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
++        if (item.empty()) {
++            err = "empty entry in comma-separated path list";
++            out.clear();
++            return false;
++        }
++        if (!seen.insert(item).second) {
++            err = "duplicate path in list: " + item;
++            out.clear();
++            return false;
++        }
++        out.push_back(item);
++        if (comma == std::string::npos) break;
++        pos = comma + 1;
++    }
++    return true;
++}
++
++}  // namespace basalt::core
+diff --git a/tests/core/asym_sidecar_test.cpp b/tests/core/asym_sidecar_test.cpp
+new file mode 100644
+index 000000000..199f4100b
+--- /dev/null
++++ b/tests/core/asym_sidecar_test.cpp
+@@ -0,0 +1,220 @@
++// tests/core/asym_sidecar_test.cpp - validation and error-path tests for PLE and expert-spill sidecars (CPU only).
++#include "basalt/core/sidecar.hpp"
++
++#include "basalt/platform/file.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_fail = 0;
++#define CHECK(c)                                                              \
++    do {                                                                      \
++        if (!(c)) {                                                           \
++            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
++            ++g_fail;                                                         \
++        }                                                                     \
++    } while (0)
++
++bool write_raw(const std::string& path, const std::vector<uint8_t>& bytes) {
++    std::FILE* f = basalt::platform::open_file_utf8(path, "wb");
++    if (!f) return false;
++    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
++    std::fclose(f);
++    return ok;
++}
++
++void test_ple_sidecar(const std::string& prefix) {
++    using namespace basalt::core;
++    constexpr uint64_t kRows = 128;
++    constexpr uint64_t kRowBytes = 170;
++    constexpr uint64_t kTableBytes = kRows * kRowBytes;
++    const uint8_t digest_a[32] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
++                                  17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
++    const uint8_t digest_b[32] = {9, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
++                                  17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
++
++    const std::string p_hdr = prefix + "_ple_hdr.bpl";
++    const std::string p_raw = prefix + "_ple_raw.bin";
++    const std::string p_bad = prefix + "_ple_bad.bpl";
++
++    // Valid BASALTPL headered sidecar
++    {
++        PleSidecarHeader h{};
++        std::memcpy(h.magic, kPleSidecarMagic, 8);
++        h.version = kSidecarVersion;
++        h.row_bytes = kRowBytes;
++        h.n_rows = kRows;
++        h.data_offset = 4096;
++        h.data_bytes = kTableBytes;
++        std::memcpy(h.sha256, digest_a, 32);
++
++        std::vector<uint8_t> buf(4096 + kTableBytes, 0x33);
++        std::memset(buf.data(), 0, 4096);
++        std::memcpy(buf.data(), &h, sizeof h);
++        CHECK(write_raw(p_hdr, buf));
++
++        uint64_t off = 999;
++        std::string err;
++        CHECK(resolve_ple_sidecar(p_hdr, kRows, kRowBytes, digest_a, off, err));
++        CHECK(off == 4096);
++        // Matching against nullptr or zero digest also passes
++        CHECK(resolve_ple_sidecar(p_hdr, kRows, kRowBytes, nullptr, off, err));
++        // Wrong SHA-256 fails fast
++        CHECK(!resolve_ple_sidecar(p_hdr, kRows, kRowBytes, digest_b, off, err));
++        // Wrong row_bytes or n_rows fails fast
++        CHECK(!resolve_ple_sidecar(p_hdr, kRows, kRowBytes + 1, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, kRows + 1, kRowBytes, digest_a, off, err));
++    }
++
++    // Valid raw exact-size sidecar
++    {
++        std::vector<uint8_t> raw(kTableBytes, 0x77);
++        CHECK(write_raw(p_raw, raw));
++        uint64_t off = 999;
++        std::string err;
++        CHECK(resolve_ple_sidecar(p_raw, kRows, kRowBytes, digest_a, off, err));
++        CHECK(off == 0);
++        // Truncated raw sidecar rejected
++        raw.pop_back();
++        CHECK(write_raw(p_raw, raw));
++        CHECK(!resolve_ple_sidecar(p_raw, kRows, kRowBytes, digest_a, off, err));
++    }
++
++    // Bad header cases: unaligned data_offset, truncated payload, wrong version
++    {
++        PleSidecarHeader h{};
++        std::memcpy(h.magic, kPleSidecarMagic, 8);
++        h.version = kSidecarVersion;
++        h.row_bytes = kRowBytes;
++        h.n_rows = kRows;
++        h.data_offset = 128;  // not 4096-aligned
++        h.data_bytes = kTableBytes;
++        std::vector<uint8_t> buf(4096 + kTableBytes, 0);
++        std::memcpy(buf.data(), &h, sizeof h);
++        CHECK(write_raw(p_bad, buf));
++        uint64_t off = 0;
++        std::string err;
++        CHECK(!resolve_ple_sidecar(p_bad, kRows, kRowBytes, nullptr, off, err));
++
++        h.data_offset = 4096;
++        h.version = 99;
++        std::memcpy(buf.data(), &h, sizeof h);
++        CHECK(write_raw(p_bad, buf));
++        CHECK(!resolve_ple_sidecar(p_bad, kRows, kRowBytes, nullptr, off, err));
++
++        h.version = kSidecarVersion;
++        buf.resize(4096 + kTableBytes - 1);
++        std::memcpy(buf.data(), &h, sizeof h);
++        CHECK(write_raw(p_bad, buf));
++        CHECK(!resolve_ple_sidecar(p_bad, kRows, kRowBytes, nullptr, off, err));
++    }
++
++    basalt::platform::remove_file(p_hdr);
++    basalt::platform::remove_file(p_raw);
++    basalt::platform::remove_file(p_bad);
++}
++
++void test_expert_sidecar(const std::string& prefix) {
++    using namespace basalt::core;
++    constexpr uint64_t kPrimaryBytes = 10u << 20;
++    constexpr uint64_t kSecOff = 2u << 20;
++    constexpr uint64_t kSecBytes = 4u << 20;
++    const uint8_t sha_ok[32] = {0xAA, 0xBB, 0xCC, 0xDD};
++    const uint8_t sha_bad[32] = {0x11, 0x22, 0x33, 0x44};
++
++    const std::string p_bsx = prefix + "_exp.bsx";
++    const std::string p_sec = prefix + "_exp_sec.bin";
++
++    // Valid BASALTXS sidecar with 2 disjoint extents
++    {
++        ExpertSidecarHeader h{};
++        std::memcpy(h.magic, kExpertSidecarMagic, 8);
++        h.version = kSidecarVersion;
++        h.n_extents = 2;
++        h.source_bytes = kSecBytes;
++        h.data_offset = 4096;
++        std::memcpy(h.section_sha256, sha_ok, 32);
++
++        ExpertSidecarExtent exts[2] = {
++            {0, 65536, 4096},
++            {1u << 20, 65536, 4096 + 65536},
++        };
++        std::vector<uint8_t> buf(4096 + 131072, 0);
++        std::memcpy(buf.data(), &h, sizeof h);
++        std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
++        CHECK(write_raw(p_bsx, buf));
++
++        basalt::platform::DriveSpec ds;
++        std::string err;
++        CHECK(resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(!ds.full_coverage);
++        CHECK(ds.extents.size() == 2);
++        CHECK(ds.extents[0].logical_offset == kSecOff && ds.extents[0].length == 65536 &&
++              ds.extents[0].local_offset == 4096);
++        CHECK(ds.extents[1].logical_offset == kSecOff + (1u << 20) && ds.extents[1].local_offset == 4096 + 65536);
++
++        // SHA mismatch fails
++        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_bad, ds, err));
++        // Wrong section size fails
++        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes + 4096, sha_ok, ds, err));
++
++        // Overlapping extents rejected
++        exts[1].section_offset = 32768;
++        std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
++        CHECK(write_raw(p_bsx, buf));
++        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++
++        // Unaligned extent rejected
++        exts[1].section_offset = 65536 + 123;
++        std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
++        CHECK(write_raw(p_bsx, buf));
++        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++    }
++
++    // Raw section mirror
++    {
++        std::vector<uint8_t> raw(kSecBytes, 0);
++        CHECK(write_raw(p_sec, raw));
++        basalt::platform::DriveSpec ds;
++        std::string err;
++        CHECK(resolve_expert_sidecar(p_sec, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++        CHECK(ds.full_coverage);
++        CHECK(ds.logical_base == kSecOff && ds.local_base == 0 && ds.coverage_bytes == kSecBytes);
++
++        // Wrong size rejected
++        CHECK(!resolve_expert_sidecar(p_sec, kPrimaryBytes, kSecOff, kSecBytes + 4096, nullptr, ds, err));
++    }
++
++    basalt::platform::remove_file(p_bsx);
++    basalt::platform::remove_file(p_sec);
++}
++
++void test_parse_path_list() {
++    using basalt::core::parse_path_list;
++    std::vector<std::string> out;
++    std::string err;
++
++    CHECK(parse_path_list("", out, err) && out.empty());
++    CHECK(parse_path_list(" /a/one.bsx , /b/two.bsx ", out, err) && out.size() == 2 && out[0] == "/a/one.bsx" &&
++          out[1] == "/b/two.bsx");
++    CHECK(!parse_path_list("/a/one.bsx,,/b/two.bsx", out, err));
++    CHECK(!parse_path_list("/a/one.bsx,", out, err));
++    CHECK(!parse_path_list(",/a/one.bsx", out, err));
++    CHECK(!parse_path_list("/a/one.bsx, /a/one.bsx", out, err));
++}
++
++}  // namespace
++
++int main() {
++    const std::string prefix = basalt::platform::temp_dir() + "/basalt_asym_sidecar_test";
++    test_ple_sidecar(prefix);
++    test_expert_sidecar(prefix);
++    test_parse_path_list();
++    if (g_fail) return 1;
++    std::printf("asym_sidecar_test: ok\n");
++    return 0;
++}
+diff --git a/tests/core/file_reads_test.cpp b/tests/core/file_reads_test.cpp
+index ab75a903c..17f4a445b 100644
+--- a/tests/core/file_reads_test.cpp
++++ b/tests/core/file_reads_test.cpp
+@@ -1,6 +1,7 @@
+ // tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
+ #include "basalt/core/file_reads.hpp"
+ 
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "basalt/platform/memory.hpp"
+ 
+@@ -143,6 +144,87 @@ int main() {
+     areads.start({});
+     CHECK(areads.wait(err));
+ 
++    // multi-drive expert-spill sidecar (BASALTXS partial extents + raw full mirror): bit-exact parity across aligned
++    // and unaligned reads spanning covered and uncovered ranges
++    {
++        constexpr uint64_t kSecOff = 1u << 20;
++        constexpr uint64_t kSecBytes = 4u << 20;
++        constexpr uint64_t kChunk = 512u << 10;
++        const std::string sp_partial = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_spill.bsx";
++        const std::string sp_mirror = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_mirror.bin";
++
++        // Full raw mirror of apath
++        {
++            std::FILE* f = std::fopen(sp_mirror.c_str(), "wb");
++            CHECK(f && std::fwrite(adata.data(), 1, adata.size(), f) == adata.size());
++            if (f) std::fclose(f);
++        }
++        // Partial BASALTXS sidecar covering alternating 512 KiB extents of [kSecOff, kSecOff + kSecBytes)
++        {
++            basalt::core::ExpertSidecarHeader h{};
++            std::memcpy(h.magic, basalt::core::kExpertSidecarMagic, 8);
++            h.version = basalt::core::kSidecarVersion;
++            h.n_extents = 4;
++            h.source_bytes = kSecBytes;
++            h.data_offset = 4096;
++            std::vector<basalt::core::ExpertSidecarExtent> exts;
++            std::vector<uint8_t> payload;
++            for (uint64_t i = 0; i < 4; ++i) {
++                const uint64_t sec_off = i * (2 * kChunk);
++                const uint64_t loc_off = h.data_offset + payload.size();
++                exts.push_back({sec_off, kChunk, loc_off});
++                payload.insert(payload.end(), adata.begin() + (ptrdiff_t) (kSecOff + sec_off),
++                               adata.begin() + (ptrdiff_t) (kSecOff + sec_off + kChunk));
++            }
++            std::vector<uint8_t> hdr_page(4096, 0);
++            std::memcpy(hdr_page.data(), &h, sizeof h);
++            std::memcpy(hdr_page.data() + sizeof h, exts.data(), exts.size() * sizeof(exts[0]));
++            std::FILE* f = std::fopen(sp_partial.c_str(), "wb");
++            CHECK(f && std::fwrite(hdr_page.data(), 1, hdr_page.size(), f) == hdr_page.size());
++            CHECK(f && std::fwrite(payload.data(), 1, payload.size(), f) == payload.size());
++            if (f) std::fclose(f);
++        }
++
++        FileReads multi;
++        CHECK(multi.open(apath, afd, {sp_partial, sp_mirror}, kSecOff, kSecBytes, nullptr, err, false));
++        CHECK(multi.drive_count() == 3);
++
++        for (int round = 0; round < 3; ++round) {
++            std::vector<std::vector<uint8_t>> mdst;
++            std::vector<FileReads::Blob> mblobs;
++            const uint64_t moffs[] = {0, kSecOff, kSecOff + kChunk, kSecOff + 2 * kChunk + 137,
++                                      kSecOff + 5 * kChunk + 4096, kABytes - (1u << 20)};
++            const uint64_t mlens[] = {512u << 10, kChunk, kChunk, 700000, 400000, 1u << 20};
++            for (size_t i = 0; i < sizeof(moffs) / sizeof(moffs[0]); ++i) mdst.emplace_back(mlens[i], 0);
++            for (size_t i = 0; i < mdst.size(); ++i) mblobs.push_back({moffs[i], mlens[i], mdst[i].data()});
++            multi.start(mblobs);
++            CHECK(multi.wait(err));
++            for (size_t i = 0; i < mdst.size(); ++i) {
++                CHECK(std::memcmp(mdst[i].data(), adata.data() + moffs[i], mlens[i]) == 0);
++            }
++        }
++        const auto stats = multi.drive_stats();
++        CHECK(stats.size() == 3);
++        uint64_t sum_reads = 0;
++        for (const auto& st : stats) sum_reads += st.reads;
++        CHECK(sum_reads > 0);
++        CHECK(multi.effective_bw_bps() > 0.0);
++
++        // Invalid sidecar fails fast instead of silently falling back
++        FileReads bad_multi;
++        CHECK(!bad_multi.open(apath, afd, {std::string(BASALT_TEST_TMPDIR) + "/missing_sidecar.bsx"}, kSecOff,
++                              kSecBytes, nullptr, err, false));
++        CHECK(!bad_multi.is_open());
++
++        // Duplicate primary path rejected cleanly
++        FileReads dup_multi;
++        CHECK(!dup_multi.open(apath, afd, {apath}, kSecOff, kSecBytes, nullptr, err, false));
++        CHECK(!dup_multi.is_open());
++
++        std::remove(sp_partial.c_str());
++        std::remove(sp_mirror.c_str());
++    }
++
+     basalt::platform::close_fd(afd);
+     std::remove(apath.c_str());
+     basalt::platform::close_fd(fd);
+diff --git a/tests/core/prefetch_budget_test.cpp b/tests/core/prefetch_budget_test.cpp
+new file mode 100644
+index 000000000..3ade5221c
+--- /dev/null
++++ b/tests/core/prefetch_budget_test.cpp
+@@ -0,0 +1,72 @@
++// tests/core/prefetch_budget_test.cpp - compute-shadow prefetch budget and breakeven tests (CPU only).
++#include "basalt/core/prefetch_budget.hpp"
++
++#include <cmath>
++#include <cstdio>
++
++namespace {
++
++int g_fail = 0;
++#define CHECK(c)                                                              \
++    do {                                                                      \
++        if (!(c)) {                                                           \
++            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
++            ++g_fail;                                                         \
++        }                                                                     \
++    } while (0)
++
++}  // namespace
++
++int main() {
++    using basalt::core::compute_prefetch_budget;
++    using basalt::core::prefetch_breakeven_hit_rate;
++    using basalt::core::PrefetchBudgetTracker;
++
++    constexpr uint64_t kSlab = 4ull << 20;  // 4 MiB slab
++    constexpr double kBw = 8.0e9;           // 8 GB/s -> 8000 bytes / us
++
++    // Shadow smaller than one slab -> budget 0 (never regress)
++    CHECK(compute_prefetch_budget(300.0, kBw, kSlab, 8, 8) == 0);
++    // Shadow fits exactly 1 slab (524.288 us * 8 GB/s = 4 MiB)
++    CHECK(compute_prefetch_budget(600.0, kBw, kSlab, 8, 8) == 1);
++    // Shadow fits 3 slabs, capped by max_misses or idle_slots
++    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8) == 3);
++    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 2, 8) == 2);
++    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 1) == 1);
++    // Confidence gate
++    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8, 0.70, 0.50) == 0);
++    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8, 0.70, 0.75) == 3);
++    // Invalid / non-finite inputs safely return 0
++    CHECK(compute_prefetch_budget(-10.0, kBw, kSlab, 8, 8) == 0);
++    CHECK(compute_prefetch_budget(1000.0, 0.0, kSlab, 8, 8) == 0);
++    CHECK(compute_prefetch_budget(1000.0, kBw, 0, 8, 8) == 0);
++    CHECK(compute_prefetch_budget(NAN, kBw, kSlab, 8, 8) == 0);
++    CHECK(compute_prefetch_budget(1000.0, INFINITY, kSlab, 8, 8) == 0);
++
++    // Breakeven hit rate property:
++    // Any k_spec <= k_budget has h* == 0.0 (strict non-regression even at 0% predictor accuracy).
++    const int k_budget = compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8);
++    CHECK(k_budget == 3);
++    CHECK(prefetch_breakeven_hit_rate(k_budget, 1700.0, kBw, kSlab) == 0.0);
++    // Naive full-width prefetching (k_spec = 8 > k_budget) requires high accuracy h* > 0.5.
++    const double h_naive = prefetch_breakeven_hit_rate(8, 1700.0, kBw, kSlab);
++    CHECK(h_naive > 0.55 && h_naive < 0.65);
++
++    // Self-calibrating EMA tracker
++    PrefetchBudgetTracker tracker;
++    CHECK(tracker.budget(kBw, kSlab, 8, 8) == 0);  // unmeasured compute shadow stays conservative (0)
++    for (int i = 0; i < 20; ++i) tracker.observe_compute_us(1200.0);
++    CHECK(std::fabs(tracker.compute_us() - 1200.0) < 1e-6);
++    CHECK(tracker.budget(kBw, kSlab, 8, 8) == 2);
++    // Fallback to internally tracked bw when live_bw_bps == 0
++    tracker.observe_bw_bps(kBw);
++    CHECK(tracker.budget(0.0, kSlab, 8, 8) == 2);
++    // Ignores non-finite / non-positive observations
++    tracker.observe_compute_us(-5.0);
++    tracker.observe_compute_us(NAN);
++    CHECK(std::fabs(tracker.compute_us() - 1200.0) < 1e-6);
++
++    if (g_fail) return 1;
++    std::printf("prefetch_budget_test: ok\n");
++    return 0;
++}
+-- 
+2.53.0
+
