@@ -54,7 +54,7 @@ Adds model-agnostic asymmetric multi-NVMe expert-spill reading, isolated PLE/Eng
 - GPU power limit (W): Pending GPU run
 - Expert placement, pinned the same in both builds: Pending GPU run
 - ABBA, four numbers in run order: Pending GPU run
-- Raw output or durable artifact link: Companion toolkit & formal Win32 IOCP proof at `https://github.com/Gavinboley/asym-nvme-moe-stream`
+- Raw output or durable artifact link: Companion toolkit (`https://github.com/Gavinboley/basalt-asym-system`) & formal Win32 IOCP proof (`https://github.com/Gavinboley/asym-nvme-moe-stream`)
 
 ## Tests run
 
