@@ -1,0 +1,514 @@
+From 156843394157c91709772c3ac75abcef996416e8 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:17:12 -0600
+Subject: [PATCH 08/15] core: spot-check sidecar bytes against the pack on open
+
+A sidecar was accepted on its geometry alone: a header's digest is compared only
+when the pack and the header both carry one, and a headerless mirror only had to
+be the right size. A copy left over from an older pack of the same size would
+then serve the wrong weights or n-gram rows. Opening a sidecar now compares up to
+16 pages spread over the bytes it serves, first and last included, with the same
+bytes of the pack, and fails on any difference. That costs at most 128 KiB of
+reads per sidecar.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/basalt/core/sidecar.hpp       |  20 +++--
+ src/core/file_reads.cpp               |   3 +-
+ src/core/sidecar.cpp                  | 102 +++++++++++++++++++++--
+ src/models/deepseek41/model.cpp       |   3 +-
+ src/models/hy4flash/model.cpp         |   3 +-
+ src/models/qwen4exp/kernels/ngram.cpp |   3 +-
+ tests/core/asym_sidecar_test.cpp      | 111 +++++++++++++++++++++-----
+ tests/ngram/ple_sidecar_test.cpp      |   4 +-
+ 8 files changed, 209 insertions(+), 40 deletions(-)
+
+diff --git a/include/basalt/core/sidecar.hpp b/include/basalt/core/sidecar.hpp
+index 81d2a3734..6412d6357 100644
+--- a/include/basalt/core/sidecar.hpp
++++ b/include/basalt/core/sidecar.hpp
+@@ -12,6 +12,10 @@
+ //        ExpertSidecarExtent records (24 bytes each), zero-padded to 4096-aligned `data_offset`, followed by extent
+ //        payloads. A headerless full-pack mirror (exact primary file size) or raw experts-section mirror (exact
+ //        section size) is also accepted.
++//
++// A header's SHA-256 is compared with the pack's section digest only when both carry one. Every sidecar, headered
++// or not, is then spot-checked: up to kSpotPages pages spread over the bytes it serves (the first and last always
++// among them) must equal the same bytes of the pack, so a stale or different copy fails to open.
+ #pragma once
+ 
+ #include "basalt/platform/multi_direct_file.hpp"
+@@ -25,6 +29,7 @@ namespace basalt::core {
+ constexpr uint32_t kSidecarVersion = 1;
+ constexpr uint64_t kSidecarAlign = 4096;
+ constexpr uint32_t kMaxSidecarExtents = 65536;
++constexpr int kSpotPages = 16;
+ 
+ constexpr char kPleSidecarMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'P', 'L'};
+ constexpr char kExpertSidecarMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'X', 'S'};
+@@ -58,15 +63,18 @@ struct ExpertSidecarExtent {
+ };
+ static_assert(sizeof(ExpertSidecarExtent) == 24);
+ 
+-/// Validates a PLE/Engram sidecar file against expected row geometry (and optional 32-byte SHA-256).
++/// Validates a PLE/Engram sidecar file against expected row geometry (and optional 32-byte SHA-256), then spot-checks
++/// it against the table at `pack_offset` in `pack_path`.
+ /// On success, sets `out_data_offset` to the 4096-aligned byte offset of row 0 in `path`.
+-bool resolve_ple_sidecar(const std::string& path, uint64_t expected_n_rows, uint64_t expected_row_bytes,
+-                         const uint8_t* expected_sha256, uint64_t& out_data_offset, std::string& err);
++bool resolve_ple_sidecar(const std::string& path, const std::string& pack_path, uint64_t pack_offset,
++                         uint64_t expected_n_rows, uint64_t expected_row_bytes, const uint8_t* expected_sha256,
++                         uint64_t& out_data_offset, std::string& err);
+ 
+-/// Validates an expert-spill sidecar file against the primary pack and `experts` section geometry.
++/// Validates an expert-spill sidecar file against the primary pack and `experts` section geometry, then spot-checks
++/// the bytes it serves against `pack_path` (`primary_file_bytes` long).
+ /// On success, populates `out_spec` for attachment to platform::MultiDirectFile.
+-bool resolve_expert_sidecar(const std::string& path, uint64_t primary_file_bytes, uint64_t section_offset,
+-                            uint64_t section_bytes, const uint8_t* expected_section_sha256,
++bool resolve_expert_sidecar(const std::string& path, const std::string& pack_path, uint64_t primary_file_bytes,
++                            uint64_t section_offset, uint64_t section_bytes, const uint8_t* expected_section_sha256,
+                             platform::DriveSpec& out_spec, std::string& err);
+ 
+ /// Splits a comma-separated list of file paths, trimming surrounding ASCII whitespace.
+diff --git a/src/core/file_reads.cpp b/src/core/file_reads.cpp
+index 8774537cd..01ea8fb4d 100644
+--- a/src/core/file_reads.cpp
++++ b/src/core/file_reads.cpp
+@@ -70,7 +70,8 @@ bool FileReads::open(const std::string& path, int fd, const std::vector<std::str
+                 return false;
+             }
+             platform::DriveSpec ds;
+-            if (!resolve_expert_sidecar(sp, primary_bytes, section_offset, section_bytes, section_sha256, ds, err)) {
++            if (!resolve_expert_sidecar(sp, path, primary_bytes, section_offset, section_bytes, section_sha256, ds,
++                                        err)) {
+                 return false;
+             }
+             ds.workers = kReaders;
+diff --git a/src/core/sidecar.cpp b/src/core/sidecar.cpp
+index 59243cb74..4e1235680 100644
+--- a/src/core/sidecar.cpp
++++ b/src/core/sidecar.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "basalt/platform/file.hpp"
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <limits>
+ #include <unordered_set>
+@@ -24,6 +25,56 @@ bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
+     return true;
+ }
+ 
++// A run of sidecar bytes and where the same bytes sit in the pack.
++struct Span {
++    uint64_t pack_offset;
++    uint64_t sidecar_offset;
++    uint64_t bytes;
++};
++
++// Compares up to kSpotPages pages spread evenly over `spans` (taken end to end, first and last page included).
++bool spot_check(const std::string& sidecar_path, const std::string& pack_path, const std::vector<Span>& spans,
++                std::string& err) {
++    constexpr uint64_t kPage = 4096;
++    uint64_t total = 0;
++    for (const Span& s : spans) total += s.bytes;
++    if (total == 0) return true;
++    const uint64_t pages = (total + kPage - 1) / kPage;
++    const uint64_t n = std::min<uint64_t>((uint64_t) kSpotPages, pages);
++    const int side_fd = platform::open_fd_utf8(sidecar_path);
++    if (side_fd < 0) {
++        err = "cannot open sidecar: " + sidecar_path;
++        return false;
++    }
++    const int pack_fd = platform::open_fd_utf8(pack_path);
++    if (pack_fd < 0) {
++        platform::close_fd(side_fd);
++        err = "cannot open model pack to check sidecar " + sidecar_path + ": " + pack_path;
++        return false;
++    }
++    std::vector<uint8_t> a(kPage), b(kPage);
++    bool ok = true;
++    for (uint64_t i = 0; i < n && ok; ++i) {
++        uint64_t at = (n == 1 ? 0 : i * (pages - 1) / (n - 1)) * kPage;
++        size_t k = 0;
++        while (at >= spans[k].bytes) at -= spans[k++].bytes;
++        const Span& s = spans[k];
++        const uint64_t len = std::min(kPage, s.bytes - at);
++        if (!platform::pread_all(side_fd, a.data(), len, s.sidecar_offset + at) ||
++            !platform::pread_all(pack_fd, b.data(), len, s.pack_offset + at)) {
++            err = "cannot read sidecar " + sidecar_path + " or model pack " + pack_path + " for the spot check";
++            ok = false;
++        } else if (std::memcmp(a.data(), b.data(), len) != 0) {
++            err = "sidecar " + sidecar_path + " differs from the model pack at pack byte " +
++                  std::to_string(s.pack_offset + at) + ": it is a stale or different copy";
++            ok = false;
++        }
++    }
++    platform::close_fd(pack_fd);
++    platform::close_fd(side_fd);
++    return ok;
++}
++
+ std::string trim_ascii(const std::string& s) {
+     size_t lo = 0, hi = s.size();
+     while (lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n')) ++lo;
+@@ -31,10 +82,8 @@ std::string trim_ascii(const std::string& s) {
+     return s.substr(lo, hi - lo);
+ }
+ 
+-}  // namespace
+-
+-bool resolve_ple_sidecar(const std::string& path, uint64_t expected_n_rows, uint64_t expected_row_bytes,
+-                         const uint8_t* expected_sha256, uint64_t& out_data_offset, std::string& err) {
++bool ple_layout(const std::string& path, uint64_t expected_n_rows, uint64_t expected_row_bytes,
++                const uint8_t* expected_sha256, uint64_t& out_data_offset, std::string& err) {
+     out_data_offset = 0;
+     if (path.empty()) {
+         err = "ple sidecar path is empty";
+@@ -107,9 +156,9 @@ bool resolve_ple_sidecar(const std::string& path, uint64_t expected_n_rows, uint
+     return false;
+ }
+ 
+-bool resolve_expert_sidecar(const std::string& path, uint64_t primary_file_bytes, uint64_t section_offset,
+-                            uint64_t section_bytes, const uint8_t* expected_section_sha256,
+-                            platform::DriveSpec& out_spec, std::string& err) {
++bool expert_layout(const std::string& path, uint64_t primary_file_bytes, uint64_t section_offset,
++                   uint64_t section_bytes, const uint8_t* expected_section_sha256, platform::DriveSpec& out_spec,
++                   std::string& err) {
+     out_spec = platform::DriveSpec{};
+     if (path.empty()) {
+         err = "expert spill sidecar path is empty";
+@@ -244,6 +293,45 @@ bool resolve_expert_sidecar(const std::string& path, uint64_t primary_file_bytes
+     return false;
+ }
+ 
++}  // namespace
++
++bool resolve_ple_sidecar(const std::string& path, const std::string& pack_path, uint64_t pack_offset,
++                         uint64_t expected_n_rows, uint64_t expected_row_bytes, const uint8_t* expected_sha256,
++                         uint64_t& out_data_offset, std::string& err) {
++    if (!ple_layout(path, expected_n_rows, expected_row_bytes, expected_sha256, out_data_offset, err)) return false;
++    if (!spot_check(path, pack_path, {Span{pack_offset, out_data_offset, expected_n_rows * expected_row_bytes}},
++                    err)) {
++        out_data_offset = 0;
++        return false;
++    }
++    return true;
++}
++
++bool resolve_expert_sidecar(const std::string& path, const std::string& pack_path, uint64_t primary_file_bytes,
++                            uint64_t section_offset, uint64_t section_bytes, const uint8_t* expected_section_sha256,
++                            platform::DriveSpec& out_spec, std::string& err) {
++    if (!expert_layout(path, primary_file_bytes, section_offset, section_bytes, expected_section_sha256, out_spec,
++                       err))
++        return false;
++    std::vector<Span> spans;
++    if (!out_spec.full_coverage) {
++        spans.reserve(out_spec.extents.size());
++        for (const platform::DriveExtent& e : out_spec.extents)
++            spans.push_back(Span{e.logical_offset, e.local_offset, e.length});
++    } else if (section_bytes > 0) {
++        // a full mirror serves the experts section, at the same place in the pack or from its own offset 0
++        spans.push_back(Span{section_offset, out_spec.local_base + (section_offset - out_spec.logical_base),
++                             section_bytes});
++    } else {
++        spans.push_back(Span{out_spec.logical_base, out_spec.local_base, out_spec.coverage_bytes});
++    }
++    if (!spot_check(path, pack_path, spans, err)) {
++        out_spec = platform::DriveSpec{};
++        return false;
++    }
++    return true;
++}
++
+ bool parse_path_list(const std::string& raw, std::vector<std::string>& out, std::string& err) {
+     out.clear();
+     if (raw.empty()) return true;
+diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
+index 647e08ef6..4a4694a7a 100644
+--- a/src/models/deepseek41/model.cpp
++++ b/src/models/deepseek41/model.cpp
+@@ -186,7 +186,8 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+         uint64_t engram_off = e.file_offset;
+         bool engram_mapped = true;
+         if (!tiers_.ple_path.empty()) {
+-            if (!core::resolve_ple_sidecar(tiers_.ple_path, e.rows, e.row_bytes, e.sha256, engram_off, err))
++            if (!core::resolve_ple_sidecar(tiers_.ple_path, e.path, e.file_offset, e.rows, e.row_bytes, e.sha256,
++                                           engram_off, err))
+                 return false;
+             engram_path = tiers_.ple_path;
+             engram_mapped = false;
+diff --git a/src/models/hy4flash/model.cpp b/src/models/hy4flash/model.cpp
+index 0c3a24ae7..004171942 100644
+--- a/src/models/hy4flash/model.cpp
++++ b/src/models/hy4flash/model.cpp
+@@ -626,7 +626,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
+         uint64_t engram_off = e.file_offset;
+         bool engram_mapped = true;
+         if (!req.ple_path.empty()) {
+-            if (!core::resolve_ple_sidecar(req.ple_path, e.rows, e.row_bytes, e.sha256, engram_off, err))
++            if (!core::resolve_ple_sidecar(req.ple_path, path, e.file_offset, e.rows, e.row_bytes, e.sha256, engram_off,
++                                           err))
+                 return {model::Status::Error, "hy4flash: " + err};
+             engram_path = req.ple_path;
+             engram_mapped = false;
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index e1076e98f..80d945ee4 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -398,7 +398,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+     bool source_mapped_elsewhere = true;
+     if (!io.sidecar_path.empty()) {
+         uint64_t sidecar_off = 0;
+-        if (!core::resolve_ple_sidecar(io.sidecar_path, impl_->n_rows, impl_->rb, nullptr, sidecar_off, err)) {
++        if (!core::resolve_ple_sidecar(io.sidecar_path, gguf_path, source_offset, impl_->n_rows, impl_->rb, nullptr,
++                                       sidecar_off, err)) {
+             close();
+             return false;
+         }
+diff --git a/tests/core/asym_sidecar_test.cpp b/tests/core/asym_sidecar_test.cpp
+index 199f4100b..6e8b381a4 100644
+--- a/tests/core/asym_sidecar_test.cpp
++++ b/tests/core/asym_sidecar_test.cpp
+@@ -27,6 +27,16 @@ bool write_raw(const std::string& path, const std::vector<uint8_t>& bytes) {
+     return ok;
+ }
+ 
++std::vector<uint8_t> pattern(size_t n, uint32_t seed) {
++    std::vector<uint8_t> v(n);
++    uint32_t x = seed;
++    for (size_t i = 0; i < n; ++i) {
++        x = x * 1664525u + 1013904223u;
++        v[i] = (uint8_t) (x >> 24);
++    }
++    return v;
++}
++
+ void test_ple_sidecar(const std::string& prefix) {
+     using namespace basalt::core;
+     constexpr uint64_t kRows = 128;
+@@ -40,6 +50,15 @@ void test_ple_sidecar(const std::string& prefix) {
+     const std::string p_hdr = prefix + "_ple_hdr.bpl";
+     const std::string p_raw = prefix + "_ple_raw.bin";
+     const std::string p_bad = prefix + "_ple_bad.bpl";
++    const std::string p_pack = prefix + "_ple_pack.bin";
++    constexpr uint64_t kPackOff = 8192;   // the table's offset inside the pack
++
++    const std::vector<uint8_t> table = pattern(kTableBytes, 7);
++    {
++        std::vector<uint8_t> pack = pattern(kPackOff + kTableBytes + 4096, 3);
++        std::memcpy(pack.data() + kPackOff, table.data(), kTableBytes);
++        CHECK(write_raw(p_pack, pack));
++    }
+ 
+     // Valid BASALTPL headered sidecar
+     {
+@@ -52,36 +71,48 @@ void test_ple_sidecar(const std::string& prefix) {
+         h.data_bytes = kTableBytes;
+         std::memcpy(h.sha256, digest_a, 32);
+ 
+-        std::vector<uint8_t> buf(4096 + kTableBytes, 0x33);
+-        std::memset(buf.data(), 0, 4096);
++        std::vector<uint8_t> buf(4096 + kTableBytes, 0);
+         std::memcpy(buf.data(), &h, sizeof h);
++        std::memcpy(buf.data() + 4096, table.data(), kTableBytes);
+         CHECK(write_raw(p_hdr, buf));
+ 
+         uint64_t off = 999;
+         std::string err;
+-        CHECK(resolve_ple_sidecar(p_hdr, kRows, kRowBytes, digest_a, off, err));
++        CHECK(resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
+         CHECK(off == 4096);
+         // Matching against nullptr or zero digest also passes
+-        CHECK(resolve_ple_sidecar(p_hdr, kRows, kRowBytes, nullptr, off, err));
++        CHECK(resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
+         // Wrong SHA-256 fails fast
+-        CHECK(!resolve_ple_sidecar(p_hdr, kRows, kRowBytes, digest_b, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_b, off, err));
+         // Wrong row_bytes or n_rows fails fast
+-        CHECK(!resolve_ple_sidecar(p_hdr, kRows, kRowBytes + 1, digest_a, off, err));
+-        CHECK(!resolve_ple_sidecar(p_hdr, kRows + 1, kRowBytes, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes + 1, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows + 1, kRowBytes, digest_a, off, err));
++        // Pointed at the wrong place in the pack: the bytes differ
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff + 4096, kRows, kRowBytes, nullptr, off, err));
++        CHECK(off == 0);
++        // A stale copy: same header and size, the last table byte changed
++        buf.back() ^= 0x5A;
++        CHECK(write_raw(p_hdr, buf));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
+     }
+ 
+     // Valid raw exact-size sidecar
+     {
+-        std::vector<uint8_t> raw(kTableBytes, 0x77);
++        std::vector<uint8_t> raw = table;
+         CHECK(write_raw(p_raw, raw));
+         uint64_t off = 999;
+         std::string err;
+-        CHECK(resolve_ple_sidecar(p_raw, kRows, kRowBytes, digest_a, off, err));
++        CHECK(resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
+         CHECK(off == 0);
++        // A raw file of the right size but other bytes (a different table) rejected
++        raw[0] ^= 0x01;
++        CHECK(write_raw(p_raw, raw));
++        CHECK(!resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
+         // Truncated raw sidecar rejected
++        raw = table;
+         raw.pop_back();
+         CHECK(write_raw(p_raw, raw));
+-        CHECK(!resolve_ple_sidecar(p_raw, kRows, kRowBytes, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
+     }
+ 
+     // Bad header cases: unaligned data_offset, truncated payload, wrong version
+@@ -98,24 +129,25 @@ void test_ple_sidecar(const std::string& prefix) {
+         CHECK(write_raw(p_bad, buf));
+         uint64_t off = 0;
+         std::string err;
+-        CHECK(!resolve_ple_sidecar(p_bad, kRows, kRowBytes, nullptr, off, err));
++        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
+ 
+         h.data_offset = 4096;
+         h.version = 99;
+         std::memcpy(buf.data(), &h, sizeof h);
+         CHECK(write_raw(p_bad, buf));
+-        CHECK(!resolve_ple_sidecar(p_bad, kRows, kRowBytes, nullptr, off, err));
++        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
+ 
+         h.version = kSidecarVersion;
+         buf.resize(4096 + kTableBytes - 1);
+         std::memcpy(buf.data(), &h, sizeof h);
+         CHECK(write_raw(p_bad, buf));
+-        CHECK(!resolve_ple_sidecar(p_bad, kRows, kRowBytes, nullptr, off, err));
++        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
+     }
+ 
+     basalt::platform::remove_file(p_hdr);
+     basalt::platform::remove_file(p_raw);
+     basalt::platform::remove_file(p_bad);
++    basalt::platform::remove_file(p_pack);
+ }
+ 
+ void test_expert_sidecar(const std::string& prefix) {
+@@ -128,6 +160,10 @@ void test_expert_sidecar(const std::string& prefix) {
+ 
+     const std::string p_bsx = prefix + "_exp.bsx";
+     const std::string p_sec = prefix + "_exp_sec.bin";
++    const std::string p_full = prefix + "_exp_full.bin";
++    const std::string p_pack = prefix + "_exp_pack.bin";
++    const std::vector<uint8_t> pack = pattern(kPrimaryBytes, 11);
++    CHECK(write_raw(p_pack, pack));
+ 
+     // Valid BASALTXS sidecar with 2 disjoint extents
+     {
+@@ -146,11 +182,13 @@ void test_expert_sidecar(const std::string& prefix) {
+         std::vector<uint8_t> buf(4096 + 131072, 0);
+         std::memcpy(buf.data(), &h, sizeof h);
+         std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
++        for (const ExpertSidecarExtent& e : exts)
++            std::memcpy(buf.data() + e.local_offset, pack.data() + kSecOff + e.section_offset, e.length);
+         CHECK(write_raw(p_bsx, buf));
+ 
+         basalt::platform::DriveSpec ds;
+         std::string err;
+-        CHECK(resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
+         CHECK(!ds.full_coverage);
+         CHECK(ds.extents.size() == 2);
+         CHECK(ds.extents[0].logical_offset == kSecOff && ds.extents[0].length == 65536 &&
+@@ -158,39 +196,70 @@ void test_expert_sidecar(const std::string& prefix) {
+         CHECK(ds.extents[1].logical_offset == kSecOff + (1u << 20) && ds.extents[1].local_offset == 4096 + 65536);
+ 
+         // SHA mismatch fails
+-        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_bad, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_bad, ds, err));
+         // Wrong section size fails
+-        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes + 4096, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes + 4096, sha_ok, ds, err));
++
++        // A stale copy: the second extent's last byte changed
++        buf.back() ^= 0x5A;
++        CHECK(write_raw(p_bsx, buf));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(ds.extents.empty());
++        buf.back() ^= 0x5A;
+ 
+         // Overlapping extents rejected
+         exts[1].section_offset = 32768;
+         std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
+         CHECK(write_raw(p_bsx, buf));
+-        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
+ 
+         // Unaligned extent rejected
+         exts[1].section_offset = 65536 + 123;
+         std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
+         CHECK(write_raw(p_bsx, buf));
+-        CHECK(!resolve_expert_sidecar(p_bsx, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
+     }
+ 
+     // Raw section mirror
+     {
+-        std::vector<uint8_t> raw(kSecBytes, 0);
++        std::vector<uint8_t> raw(pack.begin() + kSecOff, pack.begin() + kSecOff + kSecBytes);
+         CHECK(write_raw(p_sec, raw));
+         basalt::platform::DriveSpec ds;
+         std::string err;
+-        CHECK(resolve_expert_sidecar(p_sec, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++        CHECK(resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
+         CHECK(ds.full_coverage);
+         CHECK(ds.logical_base == kSecOff && ds.local_base == 0 && ds.coverage_bytes == kSecBytes);
+ 
+         // Wrong size rejected
+-        CHECK(!resolve_expert_sidecar(p_sec, kPrimaryBytes, kSecOff, kSecBytes + 4096, nullptr, ds, err));
++        CHECK(!resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes + 4096, nullptr, ds, err));
++        // Right size, first byte different (a mirror of another pack) rejected
++        raw[0] ^= 0x01;
++        CHECK(write_raw(p_sec, raw));
++        CHECK(!resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++    }
++
++    // Full pack mirror: checked over the experts section it serves
++    {
++        std::vector<uint8_t> full = pack;
++        CHECK(write_raw(p_full, full));
++        basalt::platform::DriveSpec ds;
++        std::string err;
++        CHECK(resolve_expert_sidecar(p_full, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++        CHECK(ds.full_coverage && ds.logical_base == 0 && ds.local_base == 0 && ds.coverage_bytes == kPrimaryBytes);
++        // A difference outside the experts section is not served, so it does not matter
++        full[0] ^= 0x01;
++        CHECK(write_raw(p_full, full));
++        CHECK(resolve_expert_sidecar(p_full, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++        // The last byte of the experts section is always among the pages checked
++        full[kSecOff + kSecBytes - 1] ^= 0x01;
++        CHECK(write_raw(p_full, full));
++        CHECK(!resolve_expert_sidecar(p_full, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
+     }
+ 
+     basalt::platform::remove_file(p_bsx);
+     basalt::platform::remove_file(p_sec);
++    basalt::platform::remove_file(p_full);
++    basalt::platform::remove_file(p_pack);
+ }
+ 
+ void test_parse_path_list() {
+diff --git a/tests/ngram/ple_sidecar_test.cpp b/tests/ngram/ple_sidecar_test.cpp
+index b2b19b539..0d731b590 100644
+--- a/tests/ngram/ple_sidecar_test.cpp
++++ b/tests/ngram/ple_sidecar_test.cpp
+@@ -78,8 +78,8 @@ void verify_row_width(const std::string& prefix, uint32_t row_bytes) {
+ 
+     uint64_t hdr_off = 0, raw_off = 999;
+     std::string err;
+-    CHECK(resolve_ple_sidecar(p_hdr, kRows, row_bytes, nullptr, hdr_off, err) && hdr_off == 4096);
+-    CHECK(resolve_ple_sidecar(p_raw, kRows, row_bytes, nullptr, raw_off, err) && raw_off == 0);
++    CHECK(resolve_ple_sidecar(p_hdr, p_pack, kPackOffset, kRows, row_bytes, nullptr, hdr_off, err) && hdr_off == 4096);
++    CHECK(resolve_ple_sidecar(p_raw, p_pack, kPackOffset, kRows, row_bytes, nullptr, raw_off, err) && raw_off == 0);
+ 
+     PleReader r_pack, r_hdr, r_raw;
+     CHECK(r_pack.open(p_pack, kPackOffset, kRows, 64, 0, err, row_bytes, /*mapped_elsewhere=*/true));

@@ -1,0 +1,286 @@
+From c436d6d1570dbbebe9d055d1da35055fbc521055 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:11:45 -0600
+Subject: [PATCH 06/15] core: drop the prefetch budget, which nothing calls yet
+
+The compute-shadow lookahead budget had no caller in any model, so it shipped as
+unused API. It returns with the first model that predicts its next layer's experts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cmake/tests_host.cmake                  |  6 --
+ include/basalt/core/expert_tier.hpp     | 14 ----
+ include/basalt/core/file_reads.hpp      |  1 -
+ include/basalt/core/prefetch_budget.hpp | 97 -------------------------
+ tests/core/file_reads_test.cpp          |  1 -
+ tests/core/prefetch_budget_test.cpp     | 72 ------------------
+ 6 files changed, 191 deletions(-)
+ delete mode 100644 include/basalt/core/prefetch_budget.hpp
+ delete mode 100644 tests/core/prefetch_budget_test.cpp
+
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index c992d32d2..8c23ca757 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -206,12 +206,6 @@ target_link_libraries(asym_sidecar_test PRIVATE platform warnings)
+ basalt_embed_manifest(asym_sidecar_test)
+ basalt_cpu_test(NAME asym_sidecar_test COMMAND asym_sidecar_test)
+ set_tests_properties(asym_sidecar_test PROPERTIES TIMEOUT 60)
+-add_executable(prefetch_budget_test tests/core/prefetch_budget_test.cpp)
+-target_include_directories(prefetch_budget_test PRIVATE include)
+-target_link_libraries(prefetch_budget_test PRIVATE warnings)
+-basalt_embed_manifest(prefetch_budget_test)
+-basalt_cpu_test(NAME prefetch_budget_test COMMAND prefetch_budget_test)
+-set_tests_properties(prefetch_budget_test PROPERTIES TIMEOUT 60)
+ # the shared expert tier on a synthetic pack: slots follow a routing stream with an admission threshold (needs a GPU)
+ add_executable(expert_tier_test tests/core/expert_tier_test.cpp)
+ target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})
+diff --git a/include/basalt/core/expert_tier.hpp b/include/basalt/core/expert_tier.hpp
+index f96e359e8..11b40fc3d 100644
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -26,13 +26,11 @@
+ #include "basalt/prefill/peer_share.hpp"
+ #include "basalt/platform/mapped_file.hpp"
+ #include "basalt/core/file_reads.hpp"
+-#include "basalt/core/prefetch_budget.hpp"
+ #include "basalt/core/tier_policy.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+ #include <array>
+-
+ #include <atomic>
+ #include <cstdint>
+ #include <chrono>
+@@ -535,17 +533,6 @@ public:
+     bool all_on_main() const;
+     /// The experts only the file holds.
+     program::ExpertSpill spill() const;
+-    /// Records one observed layer compute shadow (microseconds) for compute-budgeted lookahead sizing.
+-    void observe_layer_compute_us(double compute_us) { prefetch_budget_.observe_compute_us(compute_us); }
+-    /// Maximum speculative lookahead slabs that fit inside the observed layer compute shadow and idle queue headroom.
+-    int prefetch_budget(int max_misses, int idle_slots, double min_confidence = 0.0,
+-                        double predicted_confidence = 1.0) const {
+-        const uint64_t slab = s_.layers.empty() ? 0 : s_.layers[0].blob_bytes;
+-        return prefetch_budget_.budget(reads_.effective_bw_bps(), slab, max_misses, idle_slots, min_confidence,
+-                                       predicted_confidence);
+-    }
+-    /// Number of active backing drives serving file-backed experts (1 = single-pack fast path).
+-    size_t spill_drive_count() const { return reads_.drive_count(); }
+     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
+     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
+     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+@@ -879,7 +866,6 @@ private:
+     uint64_t token_ = 0;
+     platform::MappedFile file_;             ///< the experts section
+     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
+-    core::PrefetchBudgetTracker prefetch_budget_; ///< self-calibrating compute-shadow lookahead budget
+     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
+     FileReads::ReadState read_states_[kMaxK] = {};
+     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
+diff --git a/include/basalt/core/file_reads.hpp b/include/basalt/core/file_reads.hpp
+index 2b58e5334..a490da06e 100644
+--- a/include/basalt/core/file_reads.hpp
++++ b/include/basalt/core/file_reads.hpp
+@@ -51,7 +51,6 @@ public:
+     bool unbuffered() const { return direct_.bypasses_cache(); }
+     size_t drive_count() const { return direct_.drive_count(); }
+     int in_flight_depth() const { return depth_; }
+-    double effective_bw_bps() const { return direct_.effective_bw_bps(); }
+     std::vector<platform::DriveStats> drive_stats() const { return direct_.drive_stats(); }
+ 
+     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
+diff --git a/include/basalt/core/prefetch_budget.hpp b/include/basalt/core/prefetch_budget.hpp
+deleted file mode 100644
+index c811c3bf7..000000000
+--- a/include/basalt/core/prefetch_budget.hpp
++++ /dev/null
+@@ -1,97 +0,0 @@
+-// include/basalt/core/prefetch_budget.hpp - compute-shadow-bounded speculative prefetch controller.
+-//
+-// Speculative lookahead prefetching of MoE expert slabs only wins when extra speculative reads fit inside the
+-// compute shadow of the current layer (t_comp) or exceed the breakeven predictor accuracy:
+-//
+-//     k_budget = floor((t_comp * B_eff) / slab_bytes)
+-//     h*       = max(0, 1 - (t_comp * B_eff) / (k_spec * slab_bytes))
+-//
+-// Clamping speculative issue width to k_budget guarantees h* = 0 (strict non-regression regardless of hit rate)
+-// while capturing any hit that lands behind the compute shadow. Self-calibrates via EMA over measured layer
+-// compute times and effective read bandwidth.
+-#pragma once
+-
+-#include <algorithm>
+-#include <cmath>
+-#include <cstdint>
+-
+-namespace basalt::core {
+-
+-/// Maximum speculative slabs that fit cleanly within one layer's compute shadow and available queue headroom.
+-inline int compute_prefetch_budget(double compute_us, double effective_bw_bps, uint64_t slab_bytes, int max_misses,
+-                                   int idle_slots, double min_confidence = 0.0, double predicted_confidence = 1.0) {
+-    if (!std::isfinite(compute_us) || !std::isfinite(effective_bw_bps) || !std::isfinite(min_confidence) ||
+-        !std::isfinite(predicted_confidence)) {
+-        return 0;
+-    }
+-    if (compute_us <= 0.0 || effective_bw_bps <= 0.0 || slab_bytes == 0 || max_misses <= 0 || idle_slots <= 0) {
+-        return 0;
+-    }
+-    if (predicted_confidence < min_confidence) return 0;
+-
+-    const double shadow_bytes = (compute_us * 1e-6) * effective_bw_bps;
+-    const double raw = std::floor(shadow_bytes / static_cast<double>(slab_bytes));
+-    const int cap = std::min(max_misses, idle_slots);
+-    if (raw <= 0.0) return 0;
+-    if (raw >= static_cast<double>(cap)) return cap;
+-    return static_cast<int>(raw);
+-}
+-
+-/// Breakeven predictor hit rate h* in [0, 1] required for `k_spec` speculative slabs not to regress throughput.
+-/// Returns 0.0 when `k_spec` fits completely inside the compute shadow (`k_spec <= k_budget`).
+-inline double prefetch_breakeven_hit_rate(int k_spec, double compute_us, double effective_bw_bps,
+-                                          uint64_t slab_bytes) {
+-    if (k_spec <= 0 || slab_bytes == 0 || !std::isfinite(compute_us) || !std::isfinite(effective_bw_bps) ||
+-        effective_bw_bps <= 0.0) {
+-        return 1.0;
+-    }
+-    if (compute_us <= 0.0) return 1.0;
+-    const double shadow_bytes = (compute_us * 1e-6) * effective_bw_bps;
+-    const double spec_bytes = static_cast<double>(k_spec) * static_cast<double>(slab_bytes);
+-    const double h = 1.0 - (shadow_bytes / spec_bytes);
+-    return std::clamp(h, 0.0, 1.0);
+-}
+-
+-/// Self-calibrating EMA tracker for per-layer compute shadow and effective storage bandwidth.
+-class PrefetchBudgetTracker {
+-public:
+-    static constexpr double kAlpha = 0.20;
+-
+-    void reset() {
+-        compute_us_ = 0.0;
+-        bw_bps_ = 0.0;
+-        compute_samples_ = 0;
+-        bw_samples_ = 0;
+-    }
+-
+-    void observe_compute_us(double us) {
+-        if (!std::isfinite(us) || us <= 0.0) return;
+-        compute_us_ = compute_samples_ == 0 ? us : (1.0 - kAlpha) * compute_us_ + kAlpha * us;
+-        ++compute_samples_;
+-    }
+-
+-    void observe_bw_bps(double bw_bps) {
+-        if (!std::isfinite(bw_bps) || bw_bps <= 0.0) return;
+-        bw_bps_ = bw_samples_ == 0 ? bw_bps : (1.0 - kAlpha) * bw_bps_ + kAlpha * bw_bps;
+-        ++bw_samples_;
+-    }
+-
+-    double compute_us() const { return compute_us_; }
+-    double bw_bps() const { return bw_bps_; }
+-    uint64_t compute_samples() const { return compute_samples_; }
+-
+-    int budget(double live_bw_bps, uint64_t slab_bytes, int max_misses, int idle_slots, double min_confidence = 0.0,
+-               double predicted_confidence = 1.0) const {
+-        const double bw = (std::isfinite(live_bw_bps) && live_bw_bps > 0.0) ? live_bw_bps : bw_bps_;
+-        return compute_prefetch_budget(compute_us_, bw, slab_bytes, max_misses, idle_slots, min_confidence,
+-                                       predicted_confidence);
+-    }
+-
+-private:
+-    double compute_us_ = 0.0;
+-    double bw_bps_ = 0.0;
+-    uint64_t compute_samples_ = 0;
+-    uint64_t bw_samples_ = 0;
+-};
+-
+-}  // namespace basalt::core
+diff --git a/tests/core/file_reads_test.cpp b/tests/core/file_reads_test.cpp
+index 51c9af59d..66bafc498 100644
+--- a/tests/core/file_reads_test.cpp
++++ b/tests/core/file_reads_test.cpp
+@@ -290,7 +290,6 @@ int main() {
+         uint64_t sum_reads = 0;
+         for (const auto& st : stats) sum_reads += st.reads;
+         CHECK(sum_reads > 0);
+-        CHECK(multi.effective_bw_bps() > 0.0);
+ 
+         // Invalid sidecar fails fast instead of silently falling back
+         FileReads bad_multi;
+diff --git a/tests/core/prefetch_budget_test.cpp b/tests/core/prefetch_budget_test.cpp
+deleted file mode 100644
+index 3ade5221c..000000000
+--- a/tests/core/prefetch_budget_test.cpp
++++ /dev/null
+@@ -1,72 +0,0 @@
+-// tests/core/prefetch_budget_test.cpp - compute-shadow prefetch budget and breakeven tests (CPU only).
+-#include "basalt/core/prefetch_budget.hpp"
+-
+-#include <cmath>
+-#include <cstdio>
+-
+-namespace {
+-
+-int g_fail = 0;
+-#define CHECK(c)                                                              \
+-    do {                                                                      \
+-        if (!(c)) {                                                           \
+-            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
+-            ++g_fail;                                                         \
+-        }                                                                     \
+-    } while (0)
+-
+-}  // namespace
+-
+-int main() {
+-    using basalt::core::compute_prefetch_budget;
+-    using basalt::core::prefetch_breakeven_hit_rate;
+-    using basalt::core::PrefetchBudgetTracker;
+-
+-    constexpr uint64_t kSlab = 4ull << 20;  // 4 MiB slab
+-    constexpr double kBw = 8.0e9;           // 8 GB/s -> 8000 bytes / us
+-
+-    // Shadow smaller than one slab -> budget 0 (never regress)
+-    CHECK(compute_prefetch_budget(300.0, kBw, kSlab, 8, 8) == 0);
+-    // Shadow fits exactly 1 slab (524.288 us * 8 GB/s = 4 MiB)
+-    CHECK(compute_prefetch_budget(600.0, kBw, kSlab, 8, 8) == 1);
+-    // Shadow fits 3 slabs, capped by max_misses or idle_slots
+-    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8) == 3);
+-    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 2, 8) == 2);
+-    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 1) == 1);
+-    // Confidence gate
+-    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8, 0.70, 0.50) == 0);
+-    CHECK(compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8, 0.70, 0.75) == 3);
+-    // Invalid / non-finite inputs safely return 0
+-    CHECK(compute_prefetch_budget(-10.0, kBw, kSlab, 8, 8) == 0);
+-    CHECK(compute_prefetch_budget(1000.0, 0.0, kSlab, 8, 8) == 0);
+-    CHECK(compute_prefetch_budget(1000.0, kBw, 0, 8, 8) == 0);
+-    CHECK(compute_prefetch_budget(NAN, kBw, kSlab, 8, 8) == 0);
+-    CHECK(compute_prefetch_budget(1000.0, INFINITY, kSlab, 8, 8) == 0);
+-
+-    // Breakeven hit rate property:
+-    // Any k_spec <= k_budget has h* == 0.0 (strict non-regression even at 0% predictor accuracy).
+-    const int k_budget = compute_prefetch_budget(1700.0, kBw, kSlab, 8, 8);
+-    CHECK(k_budget == 3);
+-    CHECK(prefetch_breakeven_hit_rate(k_budget, 1700.0, kBw, kSlab) == 0.0);
+-    // Naive full-width prefetching (k_spec = 8 > k_budget) requires high accuracy h* > 0.5.
+-    const double h_naive = prefetch_breakeven_hit_rate(8, 1700.0, kBw, kSlab);
+-    CHECK(h_naive > 0.55 && h_naive < 0.65);
+-
+-    // Self-calibrating EMA tracker
+-    PrefetchBudgetTracker tracker;
+-    CHECK(tracker.budget(kBw, kSlab, 8, 8) == 0);  // unmeasured compute shadow stays conservative (0)
+-    for (int i = 0; i < 20; ++i) tracker.observe_compute_us(1200.0);
+-    CHECK(std::fabs(tracker.compute_us() - 1200.0) < 1e-6);
+-    CHECK(tracker.budget(kBw, kSlab, 8, 8) == 2);
+-    // Fallback to internally tracked bw when live_bw_bps == 0
+-    tracker.observe_bw_bps(kBw);
+-    CHECK(tracker.budget(0.0, kSlab, 8, 8) == 2);
+-    // Ignores non-finite / non-positive observations
+-    tracker.observe_compute_us(-5.0);
+-    tracker.observe_compute_us(NAN);
+-    CHECK(std::fabs(tracker.compute_us() - 1200.0) < 1e-6);
+-
+-    if (g_fail) return 1;
+-    std::printf("prefetch_budget_test: ok\n");
+-    return 0;
+-}

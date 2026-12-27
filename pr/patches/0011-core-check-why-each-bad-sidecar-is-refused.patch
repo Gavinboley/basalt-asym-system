@@ -1,0 +1,173 @@
+From 8e91523b554c651090d698e5071bd9dffdd02ef6 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:24:38 -0600
+Subject: [PATCH 11/15] core: check why each bad sidecar is refused
+
+With the spot check in place, a bad-header test file whose payload did not match
+the pack would be refused even if the header check it targets were gone. The
+tests now assert the reason in each error, and the bad-header PLE file carries the
+real table, so only its header can fail it (it opens once the header is fixed).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/core/asym_sidecar_test.cpp | 63 ++++++++++++++++++++++----------
+ 1 file changed, 44 insertions(+), 19 deletions(-)
+
+diff --git a/tests/core/asym_sidecar_test.cpp b/tests/core/asym_sidecar_test.cpp
+index 6e8b381a4..917b1cb78 100644
+--- a/tests/core/asym_sidecar_test.cpp
++++ b/tests/core/asym_sidecar_test.cpp
+@@ -27,6 +27,8 @@ bool write_raw(const std::string& path, const std::vector<uint8_t>& bytes) {
+     return ok;
+ }
+ 
++bool says(const std::string& err, const char* what) { return err.find(what) != std::string::npos; }
++
+ std::vector<uint8_t> pattern(size_t n, uint32_t seed) {
+     std::vector<uint8_t> v(n);
+     uint32_t x = seed;
+@@ -83,17 +85,22 @@ void test_ple_sidecar(const std::string& prefix) {
+         // Matching against nullptr or zero digest also passes
+         CHECK(resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
+         // Wrong SHA-256 fails fast
+-        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_b, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_b, off, err) &&
++              says(err, "SHA-256 does not match"));
+         // Wrong row_bytes or n_rows fails fast
+-        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes + 1, digest_a, off, err));
+-        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows + 1, kRowBytes, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes + 1, digest_a, off, err) &&
++              says(err, "geometry mismatch"));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows + 1, kRowBytes, digest_a, off, err) &&
++              says(err, "geometry mismatch"));
+         // Pointed at the wrong place in the pack: the bytes differ
+-        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff + 4096, kRows, kRowBytes, nullptr, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff + 4096, kRows, kRowBytes, nullptr, off, err) &&
++              says(err, "stale or different copy"));
+         CHECK(off == 0);
+         // A stale copy: same header and size, the last table byte changed
+         buf.back() ^= 0x5A;
+         CHECK(write_raw(p_hdr, buf));
+-        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_hdr, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err) &&
++              says(err, "stale or different copy"));
+     }
+ 
+     // Valid raw exact-size sidecar
+@@ -107,12 +114,14 @@ void test_ple_sidecar(const std::string& prefix) {
+         // A raw file of the right size but other bytes (a different table) rejected
+         raw[0] ^= 0x01;
+         CHECK(write_raw(p_raw, raw));
+-        CHECK(!resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err) &&
++              says(err, "stale or different copy"));
+         // Truncated raw sidecar rejected
+         raw = table;
+         raw.pop_back();
+         CHECK(write_raw(p_raw, raw));
+-        CHECK(!resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err));
++        CHECK(!resolve_ple_sidecar(p_raw, p_pack, kPackOff, kRows, kRowBytes, digest_a, off, err) &&
++              says(err, "size mismatch"));
+     }
+ 
+     // Bad header cases: unaligned data_offset, truncated payload, wrong version
+@@ -126,22 +135,30 @@ void test_ple_sidecar(const std::string& prefix) {
+         h.data_bytes = kTableBytes;
+         std::vector<uint8_t> buf(4096 + kTableBytes, 0);
+         std::memcpy(buf.data(), &h, sizeof h);
++        std::memcpy(buf.data() + 4096, table.data(), kTableBytes);   // the right bytes: only the header is wrong
+         CHECK(write_raw(p_bad, buf));
+         uint64_t off = 0;
+         std::string err;
+-        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
++        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err) &&
++              says(err, "not 4096-byte aligned"));
+ 
+         h.data_offset = 4096;
+         h.version = 99;
+         std::memcpy(buf.data(), &h, sizeof h);
+         CHECK(write_raw(p_bad, buf));
+-        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
++        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err) &&
++              says(err, "unsupported PLE sidecar version"));
+ 
++        // with the version fixed the same file opens, so the failures above came from the header alone
+         h.version = kSidecarVersion;
+-        buf.resize(4096 + kTableBytes - 1);
+         std::memcpy(buf.data(), &h, sizeof h);
+         CHECK(write_raw(p_bad, buf));
+-        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
++        CHECK(resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err));
++
++        buf.resize(4096 + kTableBytes - 1);
++        CHECK(write_raw(p_bad, buf));
++        CHECK(!resolve_ple_sidecar(p_bad, p_pack, kPackOff, kRows, kRowBytes, nullptr, off, err) &&
++              says(err, "truncated"));
+     }
+ 
+     basalt::platform::remove_file(p_hdr);
+@@ -196,14 +213,17 @@ void test_expert_sidecar(const std::string& prefix) {
+         CHECK(ds.extents[1].logical_offset == kSecOff + (1u << 20) && ds.extents[1].local_offset == 4096 + 65536);
+ 
+         // SHA mismatch fails
+-        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_bad, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_bad, ds, err) &&
++              says(err, "SHA-256 does not match"));
+         // Wrong section size fails
+-        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes + 4096, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes + 4096, sha_ok, ds, err) &&
++              says(err, "section size mismatch"));
+ 
+         // A stale copy: the second extent's last byte changed
+         buf.back() ^= 0x5A;
+         CHECK(write_raw(p_bsx, buf));
+-        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err) &&
++              says(err, "stale or different copy"));
+         CHECK(ds.extents.empty());
+         buf.back() ^= 0x5A;
+ 
+@@ -211,13 +231,15 @@ void test_expert_sidecar(const std::string& prefix) {
+         exts[1].section_offset = 32768;
+         std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
+         CHECK(write_raw(p_bsx, buf));
+-        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err) &&
++              says(err, "not sorted and disjoint"));
+ 
+         // Unaligned extent rejected
+         exts[1].section_offset = 65536 + 123;
+         std::memcpy(buf.data() + sizeof h, exts, sizeof exts);
+         CHECK(write_raw(p_bsx, buf));
+-        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err));
++        CHECK(!resolve_expert_sidecar(p_bsx, p_pack, kPrimaryBytes, kSecOff, kSecBytes, sha_ok, ds, err) &&
++              says(err, "not 4096-byte aligned"));
+     }
+ 
+     // Raw section mirror
+@@ -231,11 +253,13 @@ void test_expert_sidecar(const std::string& prefix) {
+         CHECK(ds.logical_base == kSecOff && ds.local_base == 0 && ds.coverage_bytes == kSecBytes);
+ 
+         // Wrong size rejected
+-        CHECK(!resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes + 4096, nullptr, ds, err));
++        CHECK(!resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes + 4096, nullptr, ds, err) &&
++              says(err, "size mismatch"));
+         // Right size, first byte different (a mirror of another pack) rejected
+         raw[0] ^= 0x01;
+         CHECK(write_raw(p_sec, raw));
+-        CHECK(!resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++        CHECK(!resolve_expert_sidecar(p_sec, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err) &&
++              says(err, "stale or different copy"));
+     }
+ 
+     // Full pack mirror: checked over the experts section it serves
+@@ -253,7 +277,8 @@ void test_expert_sidecar(const std::string& prefix) {
+         // The last byte of the experts section is always among the pages checked
+         full[kSecOff + kSecBytes - 1] ^= 0x01;
+         CHECK(write_raw(p_full, full));
+-        CHECK(!resolve_expert_sidecar(p_full, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err));
++        CHECK(!resolve_expert_sidecar(p_full, p_pack, kPrimaryBytes, kSecOff, kSecBytes, nullptr, ds, err) &&
++              says(err, "stale or different copy"));
+     }
+ 
+     basalt::platform::remove_file(p_bsx);

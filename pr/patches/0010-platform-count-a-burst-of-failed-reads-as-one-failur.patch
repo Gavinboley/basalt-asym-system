@@ -1,0 +1,144 @@
+From e403439edd1a840b66d7b56cb068899364b770ec Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:23:19 -0600
+Subject: [PATCH 10/15] platform: count a burst of failed reads as one failure
+
+A drive's estimate now halves at most once per estimator window, so the reads
+queued when a drive hiccups cost one halving instead of one each, which would
+sideline it for the rest of the run. A drive that keeps failing still drops to the
+floor. New tests read a range only the secondary covers and check that close()
+wakes a thread blocked in wait(-1).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/basalt/platform/multi_direct_file.hpp |  4 +-
+ src/platform/multi_direct_file.cpp            |  6 +-
+ tests/platform/multi_direct_file_test.cpp     | 59 +++++++++++++++++--
+ 3 files changed, 62 insertions(+), 7 deletions(-)
+
+diff --git a/include/basalt/platform/multi_direct_file.hpp b/include/basalt/platform/multi_direct_file.hpp
+index 5c5fc1b12..348eb44e4 100644
+--- a/include/basalt/platform/multi_direct_file.hpp
++++ b/include/basalt/platform/multi_direct_file.hpp
+@@ -7,7 +7,8 @@
+ // With multiple drives, each read goes whole to one of the drives that cover its entire byte range (the primary
+ // always does), picked by Join-Shortest-Weighted-Queue (JSWQ): argmin_i ((in_flight_bytes[i] + req_bytes) /
+ // bw_bps[i]), where each drive's throughput bw_bps[i] is tracked online via an active-window exponential moving
+-// average. A failed read halves its drive's estimate, so a drive that keeps failing stops drawing reads.
++// average. A failed read halves its drive's estimate, at most once per estimator window, so one burst of failures
++// costs one halving and a drive that keeps failing stops drawing reads.
+ #pragma once
+ 
+ #include "basalt/platform/direct_file.hpp"
+@@ -83,6 +84,7 @@ private:
+         double last_ts_us = 0.0;
+         double window_active_us = 0.0;
+         uint64_t window_bytes = 0;
++        double last_demote_us = 0.0;
+         bool busy = false;
+     };
+     std::vector<State> drives_;
+diff --git a/src/platform/multi_direct_file.cpp b/src/platform/multi_direct_file.cpp
+index 9b48426a8..ec654fe6f 100644
+--- a/src/platform/multi_direct_file.cpp
++++ b/src/platform/multi_direct_file.cpp
+@@ -107,7 +107,11 @@ void JswqScheduler::on_complete(int drive, uint32_t submitted_length, uint32_t b
+         if (idle) s.busy = false;
+     } else {
+         ++s.errors;
+-        s.bw_bps = std::max(s.bw_bps * 0.5, kMinBwBps);
++        // the reads queued on a drive when it fails all fail within a window: they count as one failure
++        if (s.errors == 1 || now - s.last_demote_us >= kWindowUs) {
++            s.bw_bps = std::max(s.bw_bps * 0.5, kMinBwBps);
++            s.last_demote_us = now;
++        }
+         if (idle) s.busy = false;
+     }
+ }
+diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
+index 2ea1e88ed..dccd64064 100644
+--- a/tests/platform/multi_direct_file_test.cpp
++++ b/tests/platform/multi_direct_file_test.cpp
+@@ -8,8 +8,10 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <chrono>
+ #include <queue>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ namespace {
+@@ -378,6 +380,47 @@ void test_single_and_multi_file_parity() {
+         pool.close();
+     }
+ 
++    // 3b. A range the primary does not cover is read from the secondary, and close() wakes a blocked wait.
++    {
++        DriveSpec d0;   // the primary covers only the first half here
++        d0.path = p_primary;
++        d0.workers = 2;
++        d0.full_coverage = false;
++        d0.extents = {DriveExtent{0, kTotal / 2, 0}};
++
++        DriveSpec d1;
++        d1.path = p_mirror;
++        d1.workers = 2;
++        d1.full_coverage = true;
++
++        MultiDirectFile pool;
++        std::string err;
++        CHECK(pool.open({d0, d1}, err));
++        uint8_t* buf = static_cast<uint8_t*>(DirectFile::alloc_aligned(kChunk));
++        CHECK(buf != nullptr);
++        for (size_t ch = kChunks / 2; ch < kChunks; ++ch) {
++            std::memset(buf, 0x5A, kChunk);
++            CHECK(pool.submit((uint64_t) ch * kChunk, buf, kChunk, ch, err));
++            Completion c{};
++            CHECK(pool.wait(&c, 1, 5000) == 1);
++            CHECK(c.ok && c.tag == ch && c.bytes == kChunk);
++            CHECK(std::memcmp(buf, data.data() + ch * kChunk, kChunk) == 0);
++        }
++        const auto st = pool.drive_stats();
++        CHECK(st.size() == 2 && st[0].reads == 0 && st[1].reads == kChunks / 2);
++        DirectFile::free_aligned(buf);
++
++        int woke = -1;
++        std::thread waiter([&] {
++            Completion c{};
++            woke = pool.wait(&c, 1, -1);
++        });
++        std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        pool.close();
++        waiter.join();
++        CHECK(woke == 0);
++    }
++
+     // 4. Error paths: missing file, unaligned extent, unsorted extents, out-of-bounds extent
+     {
+         MultiDirectFile bad;
+@@ -443,12 +486,18 @@ void test_jswq_failing_drive_loses_share() {
+     const int both[] = {0, 1};
+     // Equal estimates: an idle tie goes to the lower index.
+     CHECK(sched.select(both, 2, kMiB) == 0);
+-    // Drive 0 fails every read: its estimate halves per failure and stops at the floor.
+-    for (int i = 0; i < 40; ++i) {
+-        sched.on_submit(0, kMiB, 10.0 * i);
+-        sched.on_complete(0, kMiB, 0, 10.0 * i + 5.0, false);
++    // A burst: 32 queued reads fail within one window and cost one halving.
++    for (int i = 0; i < 32; ++i) sched.on_submit(0, kMiB, 0.0);
++    for (int i = 0; i < 32; ++i) sched.on_complete(0, kMiB, 0, 100.0 + i, false);
++    CHECK(sched.stats(0).errors == 32);
++    CHECK(sched.stats(0).bw_bps == JswqScheduler::kDefaultBwBps / 2);
++    // Drive 0 keeps failing, window after window: its estimate halves each window and stops at the floor.
++    for (int i = 1; i <= 40; ++i) {
++        const double t = 100.0 + i * JswqScheduler::kWindowUs;
++        sched.on_submit(0, kMiB, t);
++        sched.on_complete(0, kMiB, 0, t + 5.0, false);
+     }
+-    CHECK(sched.stats(0).errors == 40);
++    CHECK(sched.stats(0).errors == 72);
+     CHECK(sched.stats(0).bw_bps == JswqScheduler::kMinBwBps);
+     CHECK(sched.stats(0).in_flight_bytes == 0);
+     // Both idle again, yet the healthy drive now wins, even with reads queued on it.

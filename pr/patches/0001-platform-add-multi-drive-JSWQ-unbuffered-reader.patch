@@ -1,7 +1,7 @@
-From 4489fbf18e8a8a27c8d82d1733a5c7ff1bb66ce0 Mon Sep 17 00:00:00 2001
+From 1d6aca78baa9c5e2434eea47551e85aa26aa63ea Mon Sep 17 00:00:00 2001
 From: Gavin Boley <gavinboley@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 11:06:05 -0600
-Subject: [PATCH 1/4] platform: add multi-drive JSWQ unbuffered reader
+Subject: [PATCH 01/15] platform: add multi-drive JSWQ unbuffered reader
 
 ---
  cmake/platform.cmake                          |   1 +
@@ -15,7 +15,7 @@ Subject: [PATCH 1/4] platform: add multi-drive JSWQ unbuffered reader
  create mode 100644 tests/platform/multi_direct_file_test.cpp
 
 diff --git a/cmake/platform.cmake b/cmake/platform.cmake
-index 28519c506..561c362b4 100644
+index b7a0bac5a..a05b8830a 100644
 --- a/cmake/platform.cmake
 +++ b/cmake/platform.cmake
 @@ -64,6 +64,7 @@ add_library(platform STATIC
@@ -27,10 +27,10 @@ index 28519c506..561c362b4 100644
    ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
    ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
 diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
-index 71dd4314e..8adc0509f 100644
+index 87778cea9..595af1e01 100644
 --- a/cmake/tests_host.cmake
 +++ b/cmake/tests_host.cmake
-@@ -46,7 +46,7 @@ endif()
+@@ -52,7 +52,7 @@ endif()
  
  # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
  # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
@@ -1103,6 +1103,3 @@ index 000000000..40bba9e54
 +    std::printf("platform_multi_direct_file_test: ok\n");
 +    return 0;
 +}
--- 
-2.53.0
-

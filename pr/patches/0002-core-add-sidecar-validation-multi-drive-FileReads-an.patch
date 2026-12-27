@@ -1,8 +1,8 @@
-From 79fa268028cf95ed330986325fb0a0252a22f206 Mon Sep 17 00:00:00 2001
+From 678608110e99e685b7f62c0b765278b6b2e1726d Mon Sep 17 00:00:00 2001
 From: Gavin Boley <gavinboley@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 11:08:43 -0600
-Subject: [PATCH 2/4] core: add sidecar validation, multi-drive FileReads, and
- prefetch budget
+Subject: [PATCH 02/15] core: add sidecar validation, multi-drive FileReads,
+ and prefetch budget
 
 ---
  cmake/platform.cmake                    |   8 +-
@@ -25,11 +25,11 @@ Subject: [PATCH 2/4] core: add sidecar validation, multi-drive FileReads, and
  create mode 100644 tests/core/prefetch_budget_test.cpp
 
 diff --git a/cmake/platform.cmake b/cmake/platform.cmake
-index 561c362b4..5ce557a7c 100644
+index a05b8830a..f8e3dcfda 100644
 --- a/cmake/platform.cmake
 +++ b/cmake/platform.cmake
-@@ -77,9 +77,11 @@ if(WIN32)
-   target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
+@@ -78,9 +78,11 @@ if(WIN32)
+   # battery usage window
  endif()
  
 -# The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
@@ -44,10 +44,10 @@ index 561c362b4..5ce557a7c 100644
  target_link_libraries(model_file PUBLIC platform warnings)
  
 diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
-index 8adc0509f..18c637b11 100644
+index 595af1e01..7cc39459d 100644
 --- a/cmake/tests_host.cmake
 +++ b/cmake/tests_host.cmake
-@@ -188,12 +188,24 @@ target_include_directories(peer_balance_test PRIVATE include)
+@@ -194,12 +194,24 @@ target_include_directories(peer_balance_test PRIVATE include)
  target_link_libraries(peer_balance_test PRIVATE warnings)
  basalt_embed_manifest(peer_balance_test)
  basalt_cpu_test(NAME peer_balance_test COMMAND peer_balance_test)
@@ -74,7 +74,7 @@ index 8adc0509f..18c637b11 100644
  add_executable(expert_tier_test tests/core/expert_tier_test.cpp)
  target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})
 diff --git a/include/basalt/core/file_reads.hpp b/include/basalt/core/file_reads.hpp
-index 7f937e23c..4c5abf1fe 100644
+index da67a391f..90c15f310 100644
 --- a/include/basalt/core/file_reads.hpp
 +++ b/include/basalt/core/file_reads.hpp
 @@ -7,7 +7,7 @@
@@ -104,7 +104,7 @@ index 7f937e23c..4c5abf1fe 100644
  
      /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
      /// A caller may consume a destination earlier once its state is Ready (acquire).
-@@ -70,7 +77,7 @@ private:
+@@ -74,7 +81,7 @@ private:
      bool read_buffered(const std::vector<Blob>& blobs);
      void complete(const Blob& blob, bool ok);
  
@@ -311,7 +311,7 @@ index 000000000..81d2a3734
 +
 +}  // namespace basalt::core
 diff --git a/src/core/file_reads.cpp b/src/core/file_reads.cpp
-index cd0ab32d0..cf8361d62 100644
+index dea4a8ab3..8b1a2c9bb 100644
 --- a/src/core/file_reads.cpp
 +++ b/src/core/file_reads.cpp
 @@ -1,6 +1,7 @@
@@ -911,7 +911,7 @@ index 000000000..199f4100b
 +    return 0;
 +}
 diff --git a/tests/core/file_reads_test.cpp b/tests/core/file_reads_test.cpp
-index ab75a903c..17f4a445b 100644
+index 87c60b3b7..96ab2da75 100644
 --- a/tests/core/file_reads_test.cpp
 +++ b/tests/core/file_reads_test.cpp
 @@ -1,6 +1,7 @@
@@ -922,7 +922,7 @@ index ab75a903c..17f4a445b 100644
  #include "basalt/platform/file.hpp"
  #include "basalt/platform/memory.hpp"
  
-@@ -143,6 +144,87 @@ int main() {
+@@ -182,6 +183,87 @@ int main() {
      areads.start({});
      CHECK(areads.wait(err));
  
@@ -1088,6 +1088,3 @@ index 000000000..3ade5221c
 +    std::printf("prefetch_budget_test: ok\n");
 +    return 0;
 +}
--- 
-2.53.0
-

@@ -1,0 +1,299 @@
+From 2fdafc201c7dd42574644357f4eb87cd7e13edfd Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:32:22 -0600
+Subject: [PATCH 05/15] core: scale FileReads queue depth per drive for PCIe
+ 5.0 and multi-NVMe
+
+Scale FileReads in-flight depth with active drive count (32 per drive, capped at 256: 32 for 1x, 64 for dual PCIe 5.0, 96/128 for 3-4 NVMe boards, up to 256 for server arrays up to kMaxDrives=16) while bounding misaligned staging buffers at 64 slots so single-drive memory stays 32 MiB and direct 4096-aligned reads fly without staging. Add JSWQ convergence tests for dual PCIe 5.0, Gen5+Gen4, quad-NVMe, and 8-drive server arrays, plus a 4-drive FileReads staging-pressure test.
+---
+ include/basalt/core/file_reads.hpp        |   5 +-
+ src/core/file_reads.cpp                   | 103 +++++++++++++++-------
+ tests/core/file_reads_test.cpp            |  43 +++++++++
+ tests/platform/multi_direct_file_test.cpp |  35 ++++++++
+ 4 files changed, 152 insertions(+), 34 deletions(-)
+
+diff --git a/include/basalt/core/file_reads.hpp b/include/basalt/core/file_reads.hpp
+index 90c15f310..2b58e5334 100644
+--- a/include/basalt/core/file_reads.hpp
++++ b/include/basalt/core/file_reads.hpp
+@@ -50,6 +50,7 @@ public:
+     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
+     bool unbuffered() const { return direct_.bypasses_cache(); }
+     size_t drive_count() const { return direct_.drive_count(); }
++    int in_flight_depth() const { return depth_; }
+     double effective_bw_bps() const { return direct_.effective_bw_bps(); }
+     std::vector<platform::DriveStats> drive_stats() const { return direct_.drive_stats(); }
+ 
+@@ -83,7 +84,9 @@ private:
+ 
+     platform::MultiDirectFile direct_;
+     int fd_ = -1;
+-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
++    int depth_ = 0;               ///< max pieces in flight (scales with drive count for multi-NVMe / PCIe 5.0)
++    int stage_slots_ = 0;         ///< bounded staging buffers for misaligned pieces
++    uint8_t* stage_ = nullptr;    ///< stage_slots_ aligned buffers of one piece each
+     std::vector<Piece> pieces_;
+     std::thread thread_;
+     std::mutex mu_;
+diff --git a/src/core/file_reads.cpp b/src/core/file_reads.cpp
+index 8b1a2c9bb..8774537cd 100644
+--- a/src/core/file_reads.cpp
++++ b/src/core/file_reads.cpp
+@@ -13,8 +13,10 @@ namespace basalt::core {
+ namespace {
+ 
+ constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
+-constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+-constexpr int kReaders = 8;              // threads issuing the reads
++constexpr int kDepthPerDrive = 32;       // pieces in flight per drive: saturates PCIe 5.0 NVMe (~14+ GB/s) per drive
++constexpr int kMaxDepth = 256;           // aggregate ceiling (1->32, 2->64, 3->96, 4->128, 8..16->256)
++constexpr int kMaxStageSlots = 64;       // bounded staging RAM for misaligned pieces; aligned direct pieces use none
++constexpr int kReaders = 8;              // threads issuing the reads per drive
+ constexpr uint64_t kAlign = platform::DirectFile::alignment();
+ constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
+ 
+@@ -81,14 +83,23 @@ bool FileReads::open(const std::string& path, int fd, const std::vector<std::str
+             return false;
+         }
+         if (direct_.drive_count() > 1) {
+-            basalt::log::info("basalt", "expert spill: %zu backing files active via JSWQ", direct_.drive_count());
++            const int d = std::min(kMaxDepth, kDepthPerDrive * (int) direct_.drive_count());
++            basalt::log::info("basalt", "expert spill: %zu backing files active via JSWQ (depth %d)",
++                              direct_.drive_count(), d);
+         }
+     }
+ 
++    depth_ = 0;
++    stage_slots_ = 0;
+     if (direct_ok) {
+-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
++        const int drives = (int) std::max<size_t>(1, direct_.drive_count());
++        depth_ = std::min(kMaxDepth, kDepthPerDrive * drives);
++        stage_slots_ = std::min(depth_, kMaxStageSlots);
++        stage_ = (uint8_t*) platform::alloc_aligned(kStage * (size_t) stage_slots_, kAlign);
+         if (stage_ == nullptr) {
+             direct_.close();
++            depth_ = 0;
++            stage_slots_ = 0;
+             err = "cannot allocate the file read buffers";
+             return false;
+         }
+@@ -101,6 +112,8 @@ bool FileReads::open(const std::string& path, int fd, const std::vector<std::str
+         direct_.close();
+         platform::free_aligned(stage_);
+         stage_ = nullptr;
++        depth_ = 0;
++        stage_slots_ = 0;
+         err = std::string("cannot start the file read thread: ") + e.what();
+         return false;
+     }
+@@ -231,56 +244,80 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
+         if (--b.pending == 0) complete(blobs[p.blob], b.ok);
+     };
+     const auto by_cache = [&](const Piece& p) { landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip)); };
++    const int depth = std::max(1, depth_);
++    const int nstage = std::max(0, stage_slots_);
+     size_t next = 0;
+     int in_flight = 0;
+-    int piece_of[kDepth] = {};
+-    bool active[kDepth] = {};
++    std::vector<int> piece_of((size_t) depth, 0);
++    std::vector<int> stage_of((size_t) depth, -1);
++    std::vector<uint8_t> active((size_t) depth, 0);
++    std::vector<int> free_slots;
++    free_slots.reserve((size_t) depth);
++    for (int s = depth - 1; s >= 0; --s) free_slots.push_back(s);
++    std::vector<int> free_stage;
++    free_stage.reserve((size_t) nstage);
++    for (int b = nstage - 1; b >= 0; --b) free_stage.push_back(b);
+     std::string err;
+-    const auto submit = [&](int buf) {
+-        while (next < pieces_.size()) {
++    const auto submit_more = [&] {
++        while (next < pieces_.size() && !free_slots.empty()) {
++            const Piece& pc = pieces_[next];
++            int sbuf = -1;
++            if (!pc.direct) {
++                if (free_stage.empty()) break;  // all stage_slots_ are active in flight -> wait() will free one
++                sbuf = free_stage.back();
++            }
++            const int slot = free_slots.back();
++            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) sbuf * kStage;
+             const size_t i = next++;
+-            const Piece& pc = pieces_[i];
+-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+-            if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
+-                piece_of[buf] = (int) i;
+-                active[buf] = true;
++            if (direct_.submit(pc.at, into, pc.length, (uint64_t) slot, err)) {
++                free_slots.pop_back();
++                if (sbuf >= 0) free_stage.pop_back();
++                piece_of[(size_t) slot] = (int) i;
++                stage_of[(size_t) slot] = sbuf;
++                active[(size_t) slot] = 1;
+                 ++in_flight;
+-                return;
++            } else {
++                by_cache(pieces_[i]);
+             }
+-            by_cache(pieces_[i]);
+         }
+     };
+-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+-    platform::Completion done[kDepth];
++    submit_more();
++    std::vector<platform::Completion> done((size_t) depth);
+     while (in_flight > 0) {
+-        const int n = direct_.wait(done, kDepth, -1);
++        const int n = direct_.wait(done.data(), depth, -1);
+         if (n <= 0) {
+             direct_.close();
+-            for (int buf = 0; buf < kDepth; ++buf) {
+-                if (active[buf]) {
+-                    by_cache(pieces_[(size_t) piece_of[buf]]);
+-                    active[buf] = false;
++            for (int slot = 0; slot < depth; ++slot) {
++                if (active[(size_t) slot]) {
++                    by_cache(pieces_[(size_t) piece_of[(size_t) slot]]);
++                    active[(size_t) slot] = 0;
+                 }
+             }
+             while (next < pieces_.size()) by_cache(pieces_[next++]);
+             break;
+         }
+         for (int c = 0; c < n; ++c) {
+-            if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
+-            if (done[c].tag >= (uint64_t) kDepth) continue;
+-            const int buf = (int) done[c].tag;
+-            if (!active[buf]) continue;
+-            const Piece& p = pieces_[(size_t) piece_of[buf]];
+-            active[buf] = false;
++            if (done[(size_t) c].tag == platform::DirectFile::WAKE_TAG) continue;
++            if (done[(size_t) c].tag >= (uint64_t) depth) continue;
++            const int slot = (int) done[(size_t) c].tag;
++            if (!active[(size_t) slot]) continue;
++            const Piece& p = pieces_[(size_t) piece_of[(size_t) slot]];
++            const int sbuf = stage_of[(size_t) slot];
++            active[(size_t) slot] = 0;
++            stage_of[(size_t) slot] = -1;
++            free_slots.push_back(slot);
+             --in_flight;
+-            if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
+-            else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
+-                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
++            if (done[(size_t) c].ok && p.direct && done[(size_t) c].bytes == p.length) {
++                landed(p, true);
++            } else if (done[(size_t) c].ok && !p.direct && sbuf >= 0 && done[(size_t) c].bytes >= p.skip + p.copy) {
++                std::memcpy(p.dst, stage_ + (size_t) sbuf * kStage + p.skip, p.copy);
+                 landed(p, true);
++            } else {
++                by_cache(p);
+             }
+-            else by_cache(p);
+-            submit(buf);
++            if (sbuf >= 0) free_stage.push_back(sbuf);
+         }
++        submit_more();
+     }
+     return ok;
+ }
+diff --git a/tests/core/file_reads_test.cpp b/tests/core/file_reads_test.cpp
+index 96ab2da75..51c9af59d 100644
+--- a/tests/core/file_reads_test.cpp
++++ b/tests/core/file_reads_test.cpp
+@@ -227,6 +227,49 @@ int main() {
+         FileReads multi;
+         CHECK(multi.open(apath, afd, {sp_partial, sp_mirror}, kSecOff, kSecBytes, nullptr, err, false));
+         CHECK(multi.drive_count() == 3);
++        CHECK(multi.in_flight_depth() == 96);
++
++        // 4-drive fan-out (e.g. quad-NVMe board): depth scales to 128 while staging stays bounded at 64,
++        // exercising both aligned direct reads and >64 misaligned staged reads in one batch without deadlock.
++        {
++            const std::string sp_mirror2 = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_mirror2.bin";
++            {
++                std::FILE* f = std::fopen(sp_mirror2.c_str(), "wb");
++                CHECK(f && std::fwrite(adata.data(), 1, adata.size(), f) == adata.size());
++                if (f) std::fclose(f);
++            }
++            FileReads quad;
++            CHECK(quad.open(apath, afd, {sp_partial, sp_mirror, sp_mirror2}, kSecOff, kSecBytes, nullptr, err, false));
++            CHECK(quad.drive_count() == 4);
++            CHECK(quad.in_flight_depth() == 128);
++
++            constexpr size_t kMisaligned = 80;  // exceeds kMaxStageSlots (64)
++            constexpr size_t kDirect = 24;
++            std::vector<std::vector<uint8_t>> unaligned_dst(kMisaligned);
++            std::vector<uint8_t*> direct_dst(kDirect, nullptr);
++            std::vector<FileReads::Blob> qblobs;
++            qblobs.reserve(kMisaligned + kDirect);
++            for (size_t i = 0; i < kMisaligned; ++i) {
++                const uint64_t off = ((i * 32768u) % (kABytes - 65536u)) + 137u;
++                unaligned_dst[i].resize(12345u);
++                qblobs.push_back({off, unaligned_dst[i].size(), unaligned_dst[i].data()});
++            }
++            for (size_t i = 0; i < kDirect; ++i) {
++                const uint64_t off = ((i * 65536u) % (kABytes - 65536u)) / 4096u * 4096u;
++                direct_dst[i] = (uint8_t*) basalt::platform::alloc_aligned(32768u, 4096);
++                qblobs.push_back({off, 32768u, direct_dst[i]});
++            }
++            quad.start(qblobs);
++            CHECK(quad.wait(err));
++            for (size_t i = 0; i < kMisaligned; ++i) {
++                CHECK(std::memcmp(unaligned_dst[i].data(), adata.data() + qblobs[i].off, unaligned_dst[i].size()) == 0);
++            }
++            for (size_t i = 0; i < kDirect; ++i) {
++                CHECK(std::memcmp(direct_dst[i], adata.data() + qblobs[kMisaligned + i].off, 32768u) == 0);
++                basalt::platform::free_aligned(direct_dst[i]);
++            }
++            std::remove(sp_mirror2.c_str());
++        }
+ 
+         for (int round = 0; round < 3; ++round) {
+             std::vector<std::vector<uint8_t>> mdst;
+diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
+index 29f96cc67..d698543d9 100644
+--- a/tests/platform/multi_direct_file_test.cpp
++++ b/tests/platform/multi_direct_file_test.cpp
+@@ -155,6 +155,41 @@ void test_jswq_convergence() {
+         for (size_t i = 0; i < 3; ++i) CHECK(std::fabs(r.shares[i] - bw[i] / sum) < 0.04);
+         CHECK(r.aggregate_bw_bps > 0.94 * sum);
+     }
++    // Dual PCIe 5.0 NVMe symmetric (14 GB/s + 14 GB/s) at 1 MiB piece size, QD 64
++    {
++        constexpr uint32_t kPiece = 1u << 20;
++        const std::vector<double> bw = {14.0e9, 14.0e9};
++        const SimResult r = simulate_jswq(bw, 64, kPiece, 2000, 0.05);
++        CHECK(std::fabs(r.shares[0] - 0.50) < 0.03);
++        CHECK(r.aggregate_bw_bps > 0.96 * (bw[0] + bw[1]));
++    }
++    // PCIe 5.0 + PCIe 4.0 asymmetric (14 GB/s + 7 GB/s) at 1 MiB piece size, QD 64
++    {
++        constexpr uint32_t kPiece = 1u << 20;
++        const std::vector<double> bw = {14.0e9, 7.0e9};
++        const SimResult r = simulate_jswq(bw, 64, kPiece, 2000, 0.05);
++        const double w0_star = bw[0] / (bw[0] + bw[1]);
++        CHECK(std::fabs(r.shares[0] - w0_star) < 0.03);
++        CHECK(r.aggregate_bw_bps > 0.96 * (bw[0] + bw[1]));
++    }
++    // Quad-NVMe mixed motherboard (2x PCIe 5.0 + 1x PCIe 4.0 + 1x PCIe 3.0) at QD 128
++    {
++        constexpr uint32_t kPiece = 1u << 20;
++        const std::vector<double> bw = {14.0e9, 14.0e9, 7.0e9, 3.5e9};
++        const SimResult r = simulate_jswq(bw, 128, kPiece, 3000, 0.05);
++        const double sum = bw[0] + bw[1] + bw[2] + bw[3];
++        for (size_t i = 0; i < 4; ++i) CHECK(std::fabs(r.shares[i] - bw[i] / sum) < 0.03);
++        CHECK(r.aggregate_bw_bps > 0.95 * sum);
++    }
++    // Server-scale 8x PCIe 5.0 NVMe array at QD 256
++    {
++        constexpr uint32_t kPiece = 1u << 20;
++        const std::vector<double> bw(8, 14.0e9);
++        const SimResult r = simulate_jswq(bw, 256, kPiece, 4000, 0.05);
++        const double sum = 8.0 * 14.0e9;
++        for (size_t i = 0; i < 8; ++i) CHECK(std::fabs(r.shares[i] - 0.125) < 0.02);
++        CHECK(r.aggregate_bw_bps > 0.95 * sum);
++    }
+ }
+ 
+ void test_single_and_multi_file_parity() {

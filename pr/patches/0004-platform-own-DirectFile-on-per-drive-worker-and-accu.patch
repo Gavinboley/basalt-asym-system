@@ -1,7 +1,7 @@
-From 9a85e7b8de522dbeb8f378b8e56dddb35cb3655b Mon Sep 17 00:00:00 2001
+From 56db11e21f2f5ce3c808656af8534b22fc846879 Mon Sep 17 00:00:00 2001
 From: Gavin Boley <gavinboley@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 11:25:16 -0600
-Subject: [PATCH 4/4] platform: own DirectFile on per-drive worker and
+Subject: [PATCH 04/15] platform: own DirectFile on per-drive worker and
  accumulate JSWQ active time
 
 ---
@@ -303,6 +303,3 @@ index 40bba9e54..29f96cc67 100644
      test_single_and_multi_file_parity();
      if (g_fail) return 1;
      std::printf("platform_multi_direct_file_test: ok\n");
--- 
-2.53.0
-

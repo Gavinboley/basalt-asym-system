@@ -1,0 +1,97 @@
+From 2cb139079d64ee7957f762d40d6805744056cacf Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:29:57 -0600
+Subject: [PATCH 13/15] platform, mistral5: state the reader's coverage rule
+ and an unused spill path
+
+The reader's header no longer says the primary covers every read (a read no drive
+covers is refused; FileReads gives the primary the whole file) and says a demoted
+drive recovers only on reopen. Tensor-mode Mistral holds every expert in RAM and
+now logs that --expert-spill-path goes unused, as ExpertTier does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/basalt/core/sidecar.hpp               |  2 +-
+ include/basalt/platform/multi_direct_file.hpp | 11 ++++++-----
+ src/models/mistral5/model_tp2.cpp             |  2 ++
+ src/platform/multi_direct_file.cpp            |  2 +-
+ tests/platform/multi_direct_file_test.cpp     |  2 +-
+ 5 files changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/include/basalt/core/sidecar.hpp b/include/basalt/core/sidecar.hpp
+index 6412d6357..ecc36097b 100644
+--- a/include/basalt/core/sidecar.hpp
++++ b/include/basalt/core/sidecar.hpp
+@@ -1,7 +1,7 @@
+ // include/basalt/core/sidecar.hpp - validated sidecar descriptors for PLE/Engram isolation and expert spill.
+ //
+ // Two small, sector-aligned little-endian container formats let a user place an extracted PLE/Engram table or a
+-// partial/full expert-section copy on a separate NVMe drive without modifying the source .basalt pack:
++// partial/full expert-section copy on another drive without modifying the source .basalt pack:
+ //
+ //   1. PLE/Engram sidecar ("BASALTPL", version 1):
+ //        PleSidecarHeader (80 bytes), zero-padded to 4096-aligned `data_offset`, followed by `n_rows * row_bytes`
+diff --git a/include/basalt/platform/multi_direct_file.hpp b/include/basalt/platform/multi_direct_file.hpp
+index 3af65e3b3..f07c49333 100644
+--- a/include/basalt/platform/multi_direct_file.hpp
++++ b/include/basalt/platform/multi_direct_file.hpp
+@@ -4,11 +4,12 @@
+ // sorted extent subsets of the same logical byte space. When only one file covers a full range with zero base
+ // offset, submit/wait/wake forward directly to that DirectFile with zero extra threads or locks.
+ //
+-// With multiple drives, each read goes whole to one of the drives that cover its entire byte range (the primary
+-// always does), picked by Join-Shortest-Weighted-Queue (JSWQ): argmin_i ((in_flight_bytes[i] + req_bytes) /
+-// bw_bps[i]), where each drive's throughput bw_bps[i] is tracked online via an active-window exponential moving
+-// average. A failed read halves its drive's estimate, at most once per estimator window, so one burst of failures
+-// costs one halving and a drive that keeps failing stops drawing reads.
++// With multiple drives, each read goes whole to one of the drives that cover its entire byte range, picked by
++// Join-Shortest-Weighted-Queue (JSWQ): argmin_i ((in_flight_bytes[i] + req_bytes) / bw_bps[i]), where each drive's
++// throughput bw_bps[i] is tracked online via an active-window exponential moving average. A read no drive covers is
++// refused; core::FileReads gives the primary the whole file, so every read there has a drive. A failed read halves
++// its drive's estimate, at most once per estimator window: failures inside one window cost one halving, a drive that
++// keeps failing stops drawing reads, and only reopening the file restores its estimate.
+ #pragma once
+ 
+ #include "basalt/platform/direct_file.hpp"
+diff --git a/src/models/mistral5/model_tp2.cpp b/src/models/mistral5/model_tp2.cpp
+index 41a68e35e..cf4032a8e 100644
+--- a/src/models/mistral5/model_tp2.cpp
++++ b/src/models/mistral5/model_tp2.cpp
+@@ -481,6 +481,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
+     ecfg.fd = fd_;
+     ecfg.path = req.paths.front();
+     ecfg.experts_range = pack_.experts_range;
++    if (!req.expert_spill_paths.empty())
++        basalt::log::info("basalt mistral5", "--expert-spill-path unused: tensor mode holds every expert in RAM");
+     ecfg.layers = pack_.experts;
+     ecfg.expert_profile = req.expert_profile;
+     ecfg.pool_workers = req.pool_workers;
+diff --git a/src/platform/multi_direct_file.cpp b/src/platform/multi_direct_file.cpp
+index 1dee72587..92a8943f3 100644
+--- a/src/platform/multi_direct_file.cpp
++++ b/src/platform/multi_direct_file.cpp
+@@ -107,7 +107,7 @@ void JswqScheduler::on_complete(int drive, uint32_t submitted_length, uint32_t b
+         if (idle) s.busy = false;
+     } else {
+         ++s.errors;
+-        // the reads queued on a drive when it fails all fail within a window: they count as one failure
++        // failures inside one window count once: the reads queued on a drive tend to fail together
+         if (s.errors == 1 || now - s.last_demote_us >= kWindowUs) {
+             s.bw_bps = std::max(s.bw_bps * 0.5, kMinBwBps);
+             s.last_demote_us = now;
+diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
+index 225560419..2d1e8aeb8 100644
+--- a/tests/platform/multi_direct_file_test.cpp
++++ b/tests/platform/multi_direct_file_test.cpp
+@@ -5,10 +5,10 @@
+ #include "basalt/platform/system.hpp"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+-#include <chrono>
+ #include <queue>
+ #include <string>
+ #include <thread>

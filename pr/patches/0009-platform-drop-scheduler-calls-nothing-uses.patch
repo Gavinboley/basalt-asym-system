@@ -1,0 +1,118 @@
+From 5ee862e84b9bd408746dddfc06ac7ceef0b8ff0a Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:21:58 -0600
+Subject: [PATCH 09/15] platform: drop scheduler calls nothing uses
+
+on_submit_failed, set_bw_bps, total_bw_bps, measured_bw_bps and
+MultiDirectFile::effective_bw_bps had no caller once the prefetch budget went.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/basalt/platform/multi_direct_file.hpp | 15 ---------
+ src/platform/multi_direct_file.cpp            | 33 -------------------
+ tests/platform/multi_direct_file_test.cpp     |  1 -
+ 3 files changed, 49 deletions(-)
+
+diff --git a/include/basalt/platform/multi_direct_file.hpp b/include/basalt/platform/multi_direct_file.hpp
+index c9e58b974..5c5fc1b12 100644
+--- a/include/basalt/platform/multi_direct_file.hpp
++++ b/include/basalt/platform/multi_direct_file.hpp
+@@ -70,18 +70,6 @@ public:
+     /// Records a completed read on `drive` at monotonic timestamp `now_us`.
+     void on_complete(int drive, uint32_t submitted_length, uint32_t bytes_transferred, double now_us, bool ok);
+ 
+-    /// Reverts a submission that failed before entering the underlying queue.
+-    void on_submit_failed(int drive, uint32_t length);
+-
+-    /// Sets a drive's bandwidth estimate explicitly (primarily for deterministic testing).
+-    void set_bw_bps(int drive, double bw_bps);
+-
+-    /// Aggregate effective bandwidth across all configured drives (sum of per-drive EMA estimates).
+-    double total_bw_bps() const;
+-
+-    /// Sum of EMA bandwidth estimates across drives with at least one completed window (0 when unmeasured).
+-    double measured_bw_bps() const;
+-
+     DriveStats stats(int drive) const;
+ 
+ private:
+@@ -140,9 +128,6 @@ public:
+     /// Wake a thread blocked in `wait` (delivers one WAKE_TAG completion).
+     void wake();
+ 
+-    /// Effective aggregate read bandwidth estimated across active drives (bytes/sec).
+-    double effective_bw_bps() const;
+-
+     /// Snapshot of per-drive counters and bandwidth estimates.
+     std::vector<DriveStats> drive_stats() const;
+ 
+diff --git a/src/platform/multi_direct_file.cpp b/src/platform/multi_direct_file.cpp
+index 427826ae3..9b48426a8 100644
+--- a/src/platform/multi_direct_file.cpp
++++ b/src/platform/multi_direct_file.cpp
+@@ -85,13 +85,6 @@ void JswqScheduler::on_submit(int drive, uint32_t length, double now) {
+     s.in_flight_bytes += length;
+ }
+ 
+-void JswqScheduler::on_submit_failed(int drive, uint32_t length) {
+-    if (drive < 0 || (size_t) drive >= drives_.size()) return;
+-    State& s = drives_[(size_t) drive];
+-    s.in_flight_bytes = s.in_flight_bytes >= length ? s.in_flight_bytes - length : 0;
+-    if (s.in_flight_bytes == 0) s.busy = false;
+-}
+-
+ void JswqScheduler::on_complete(int drive, uint32_t submitted_length, uint32_t bytes_transferred, double now, bool ok) {
+     if (drive < 0 || (size_t) drive >= drives_.size()) return;
+     State& s = drives_[(size_t) drive];
+@@ -119,26 +112,6 @@ void JswqScheduler::on_complete(int drive, uint32_t submitted_length, uint32_t b
+     }
+ }
+ 
+-void JswqScheduler::set_bw_bps(int drive, double bw_bps) {
+-    if (drive < 0 || (size_t) drive >= drives_.size()) return;
+-    drives_[(size_t) drive].bw_bps = std::clamp(bw_bps, kMinBwBps, kMaxBwBps);
+-    if (drives_[(size_t) drive].samples == 0) drives_[(size_t) drive].samples = 1;
+-}
+-
+-double JswqScheduler::total_bw_bps() const {
+-    double sum = 0.0;
+-    for (const State& s : drives_) sum += s.bw_bps;
+-    return sum;
+-}
+-
+-double JswqScheduler::measured_bw_bps() const {
+-    double sum = 0.0;
+-    for (const State& s : drives_) {
+-        if (s.samples > 0) sum += s.bw_bps;
+-    }
+-    return sum;
+-}
+-
+ DriveStats JswqScheduler::stats(int drive) const {
+     if (drive < 0 || (size_t) drive >= drives_.size()) return {};
+     const State& s = drives_[(size_t) drive];
+@@ -520,12 +493,6 @@ void MultiDirectFile::wake() {
+     impl_->cv.notify_all();
+ }
+ 
+-double MultiDirectFile::effective_bw_bps() const {
+-    if (!impl_->open_state) return 0.0;
+-    std::lock_guard<std::mutex> lk(impl_->mu);
+-    return impl_->sched.measured_bw_bps();
+-}
+-
+ std::vector<DriveStats> MultiDirectFile::drive_stats() const {
+     std::vector<DriveStats> out;
+     std::lock_guard<std::mutex> lk(impl_->mu);
+diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
+index 2c2561c46..2ea1e88ed 100644
+--- a/tests/platform/multi_direct_file_test.cpp
++++ b/tests/platform/multi_direct_file_test.cpp
+@@ -324,7 +324,6 @@ void test_single_and_multi_file_parity() {
+         }
+         CHECK(total_reads == kChunks * 4);
+         CHECK(total_bytes == total_reads * kChunk);
+-        CHECK(pool.effective_bw_bps() >= 0.0);
+ 
+         // Unaligned request refused cleanly
+         CHECK(!pool.submit(123, bufs[0], kChunk, 1, err));
