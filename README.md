@@ -16,6 +16,22 @@ Running large MoE packs (`45–160 GB`) on consumer machines with `32–64 GiB` 
 
 ---
 
+## PCIe 5.0, Dual PCIe 5.0, 3–4 NVMe Boards & Server Scaling (Theoretical Model)
+
+Basalt's `FileReads` / `MultiDirectFile` engine scales queue depth dynamically across drives (`min(256, 32 * drives)` across up to 16 drives: 1→32, 2→64, 3→96, 4→128, 8–16→256) with bounded staging memory, and `asym_planner.py` supports staggered multi-drive `BASALTXS` phase offsets (`--phase-index` / `--num-phases`) so partial sidecars on 3–4+ NVMe boards maximize union coverage instead of duplicating the same extents.
+
+- **2 drives (Dual PCIe 5.0 `28.2 GB/s` or Gen5+Gen4 `20.5 GB/s`):** Consumer sweet spot. Dual Gen5 hides all `m = 10` typical Hy4-flash misses behind layer compute (`k_budget = 10`, analytical `14.9 tok/s` vs `16.26 tok/s` compute ceiling).
+- **3–4 drives (enthusiast 3-M.2 / rare 4-M.2 HEDT boards):** Reaches `34.6–56.3 GB/s` (`k_budget = 13–21`), hiding full cold `m = 16/16` streams and unlocking `+77%` to `+167%` over equal-stripe RAID 0 on mixed-generation drives.
+- **8–16 drives (server direct PCIe 5.0 lanes):** `112.6–225.3 GB/s` (QD=256) for multi-user batched MoE or 400B–600B+ packs.
+
+*(Charts below are analytical projections anchored to measured Gen4+Gen3 JSWQ efficiency $\eta = 99.15\%$ from [`Gavinboley/asym-nvme-moe-stream`](https://github.com/Gavinboley/asym-nvme-moe-stream).)*
+
+![Theoretical PCIe 5.0 and Multi-NVMe Bandwidth Scaling](docs/figures/fig5_pcie5_multi_nvme_scaling.png)
+
+![Theoretical MoE Roofline and Diminishing Returns](docs/figures/fig6_pcie5_moe_roofline.png)
+
+---
+
 ## Turnkey Workflow (< 2 Minutes, Non-Destructive)
 
 Zero external Python dependencies (Python 3.10+ stdlib only). Source `.basalt` packs are opened **strictly read-only**.

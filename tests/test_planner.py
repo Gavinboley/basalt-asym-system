@@ -320,6 +320,47 @@ class TestBasaltAsymPlanner(unittest.TestCase):
         self.assertGreater(d["bw_gbps"], 0.0)
         self.assertEqual(d["checksum_errors"], 0)
 
+    def test_staggered_multi_nvme_pcie5_planning(self) -> None:
+        # 3 secondary drives (4-NVMe board: 2x Gen5 + Gen4 + Gen3) covering 1/3 each
+        # with staggered phases must achieve 100% disjoint union coverage.
+        sec_bytes = 12 * (4 * ap.MIB)
+        p0 = ap.plan_strided_extents(sec_bytes, 1.0 / 3.0, extent_bytes=4 * ap.MIB, phase_index=0, num_phases=3)
+        p1 = ap.plan_strided_extents(sec_bytes, 1.0 / 3.0, extent_bytes=4 * ap.MIB, phase_index=1, num_phases=3)
+        p2 = ap.plan_strided_extents(sec_bytes, 1.0 / 3.0, extent_bytes=4 * ap.MIB, phase_index=2, num_phases=3)
+        blocks_0 = {off for off, _ in p0}
+        blocks_1 = {off for off, _ in p1}
+        blocks_2 = {off for off, _ in p2}
+        self.assertEqual(len(blocks_0 & blocks_1), 0)
+        self.assertEqual(len(blocks_1 & blocks_2), 0)
+        self.assertEqual(len(blocks_0 & blocks_2), 0)
+        self.assertEqual(len(blocks_0 | blocks_1 | blocks_2), 12)
+
+        pack_path = self.tmp / "pcie5_model.basalt"
+        _build_synthetic_pack(pack_path, arch="hy4flash", experts_bytes=24 * (1 << 20), ple_mode="engram")
+        pack = ap.inspect_basalt_pack(pack_path)
+        for name in ("g5b", "g4", "g3"):
+            (self.tmp / name).mkdir()
+        d_primary = ap.DriveInfo(
+            path=str(self.tmp), mount_root="/nvme0", device_id="nvme0",
+            total_bytes=4000 * ap.GIB, free_bytes=500 * ap.GIB, media_type="NVMe", is_hdd=False, bw_gbps=14.2,
+        )
+        cands = [
+            ap.DriveInfo(path=str(self.tmp / "g5b"), mount_root="/nvme1", device_id="nvme1",
+                         total_bytes=4000 * ap.GIB, free_bytes=500 * ap.GIB, media_type="NVMe", is_hdd=False, bw_gbps=14.2, ple_p50_us=60.0),
+            ap.DriveInfo(path=str(self.tmp / "g4"), mount_root="/nvme2", device_id="nvme2",
+                         total_bytes=2000 * ap.GIB, free_bytes=500 * ap.GIB, media_type="NVMe", is_hdd=False, bw_gbps=6.5, ple_p50_us=80.0),
+            ap.DriveInfo(path=str(self.tmp / "g3"), mount_root="/nvme3", device_id="nvme3",
+                         total_bytes=1000 * ap.GIB, free_bytes=500 * ap.GIB, media_type="NVMe", is_hdd=False, bw_gbps=3.5, ple_p50_us=90.0),
+        ]
+        plan = ap.build_placement_plan(pack, primary_drive=d_primary, candidate_drives=cands, probed=True)
+        self.assertTrue(plan["ok"], plan["errors"])
+        self.assertEqual(len(plan["spill_plans"]), 3)
+        self.assertEqual([sp["phase_index"] for sp in plan["spill_plans"]], [0, 1, 2])
+        self.assertTrue(all(sp["num_phases"] == 3 for sp in plan["spill_plans"]))
+        # Minimax shares sum with primary (14.2 / 38.4 = 36.98%) to ~100%
+        total_sec_share = sum(sp["minimax_share_pct"] for sp in plan["spill_plans"])
+        self.assertAlmostEqual(total_sec_share, 100.0 * (14.2 + 6.5 + 3.5) / (14.2 + 14.2 + 6.5 + 3.5), delta=0.2)
+
     def test_optional_real_basalt_pack_header_sanity(self) -> None:
         real_pack = os.environ.get("BASALT_TEST_PACK")
         if not real_pack or not Path(real_pack).is_file():

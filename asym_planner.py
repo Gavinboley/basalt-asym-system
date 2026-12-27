@@ -461,10 +461,23 @@ def get_system_ram_bytes() -> int | None:
 # 3. Sidecar extraction (BASALTPL & BASALTXS) — read-only on source pack!
 # ---------------------------------------------------------------------------
 
-def plan_strided_extents(section_bytes: int, coverage_fraction: float, extent_bytes: int = 4 * MIB) -> list[tuple[int, int]]:
+def plan_strided_extents(
+    section_bytes: int,
+    coverage_fraction: float,
+    extent_bytes: int = 4 * MIB,
+    *,
+    phase_index: int = 0,
+    num_phases: int = 1,
+) -> list[tuple[int, int]]:
     """Build sorted, disjoint, 4096-aligned (section_offset, length) extents covering
     approximately `coverage_fraction` of `section_bytes` evenly across the section,
-    capped at MAX_SIDECAR_EXTENTS."""
+    capped at MAX_SIDECAR_EXTENTS.
+
+    When creating partial sidecars across `num_phases > 1` secondary drives (e.g.
+    3-4 NVMe boards or server arrays), pass distinct `phase_index` in
+    `[0, num_phases)` to stagger block selection and maximize union coverage."""
+    if num_phases < 1 or not (0 <= phase_index < num_phases):
+        raise ValueError(f"invalid phase_index={phase_index} for num_phases={num_phases}")
     aligned_total = _align_down(section_bytes, SIDECAR_ALIGN)
     if aligned_total == 0 or coverage_fraction <= 0.0:
         return []
@@ -485,12 +498,14 @@ def plan_strided_extents(section_bytes: int, coverage_fraction: float, extent_by
         total_blocks = max(1, aligned_total // ext_sz)
         want_blocks = max(1, min(total_blocks, int(round(total_blocks * frac))))
 
-    # Evenly distribute `want_blocks` across `total_blocks` (Bresenham stride) and merge adjacent blocks
-    chosen: list[int] = []
+    # Evenly distribute `want_blocks` across `total_blocks` (Bresenham stride) with
+    # optional phase staggering across multi-NVMe secondary sidecars, then merge adjacent blocks.
+    phase_shift = (phase_index * total_blocks) // (want_blocks * num_phases) if num_phases > 1 else 0
+    chosen_set: set[int] = set()
     for k in range(want_blocks):
-        idx = (k * total_blocks) // want_blocks
-        if not chosen or idx != chosen[-1]:
-            chosen.append(idx)
+        idx = ((k * total_blocks) // want_blocks + phase_shift) % total_blocks
+        chosen_set.add(idx)
+    chosen = sorted(chosen_set)
 
     extents: list[tuple[int, int]] = []
     for idx in chosen:
@@ -643,6 +658,8 @@ def extract_expert_sidecar(
     coverage_fraction: float,
     *,
     extent_bytes: int = 4 * MIB,
+    phase_index: int = 0,
+    num_phases: int = 1,
     dry_run: bool = True,
     resume: bool = False,
     reserve_free_bytes: int = 15 * GIB,
@@ -650,7 +667,13 @@ def extract_expert_sidecar(
     if pack.experts is None:
         raise ValueError(f"Pack has no `experts` section: {pack.path}")
     exp = pack.experts
-    extents = plan_strided_extents(exp.size, coverage_fraction, extent_bytes=extent_bytes)
+    extents = plan_strided_extents(
+        exp.size,
+        coverage_fraction,
+        extent_bytes=extent_bytes,
+        phase_index=phase_index,
+        num_phases=num_phases,
+    )
     if not extents:
         raise ValueError("Computed empty extent list (coverage_fraction too small for section size)")
 
@@ -1001,6 +1024,7 @@ def build_placement_plan(
                 if not (0.0 < user_ratio <= 1.0):
                     raise ValueError(f"--split-ratio must be 'auto' or in (0, 1], got {split_ratio}")
 
+            n_sec = len(target_spill_drives)
             for idx, (d, b_sec) in enumerate(zip(target_spill_drives, bw_secs)):
                 avail = usable_free.get(d.device_id, 0)
                 if avail < 64 * MIB:
@@ -1019,7 +1043,12 @@ def build_placement_plan(
                         f"Skipping expert spill on {d.path}: usable space covers <2% of experts section."
                     )
                     continue
-                est_extents = plan_strided_extents(pack.experts.size, actual_frac)
+                est_extents = plan_strided_extents(
+                    pack.experts.size,
+                    actual_frac,
+                    phase_index=idx,
+                    num_phases=n_sec,
+                )
                 covered = sum(l for _, l in est_extents)
                 hdr_off = _align_up(XS_HEADER.size + len(est_extents) * XS_EXTENT.size, SIDECAR_ALIGN)
                 sidecar_bytes = hdr_off + covered
@@ -1036,6 +1065,8 @@ def build_placement_plan(
                         "coverage_pct": round(100.0 * covered / pack.experts.size, 2),
                         "minimax_share_pct": round(100.0 * minimax_share, 2),
                         "n_extents": len(est_extents),
+                        "phase_index": idx,
+                        "num_phases": n_sec,
                     }
                 )
 
@@ -1269,6 +1300,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 Path(args.spill_out),
                 coverage_fraction=args.split_ratio,
                 extent_bytes=int(args.extent_mib) * MIB,
+                phase_index=args.phase_index,
+                num_phases=args.num_phases,
                 dry_run=dry_run,
                 resume=args.resume,
                 reserve_free_bytes=reserve_bytes,
@@ -1350,6 +1383,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--spill-out", default=None, help="Output path for BASALTXS sidecar")
     p_ext.add_argument("--split-ratio", type=float, default=0.35, help="Fraction of experts section to mirror (default: 0.35)")
     p_ext.add_argument("--extent-mib", type=int, default=4, help="Extent stride granularity in MiB (default: 4)")
+    p_ext.add_argument("--phase-index", type=int, default=0, help="Staggered phase index in [0, num-phases) for multi-NVMe partial sidecars")
+    p_ext.add_argument("--num-phases", type=int, default=1, help="Total secondary sidecar count for staggered multi-NVMe coverage")
     p_ext.add_argument("--reserve-free-gb", type=float, default=15.0, help="Free-space headroom to preserve (GiB)")
     p_ext.add_argument("--apply", action="store_true", help="Actually write sidecar files (default is dry-run)")
     p_ext.add_argument("--resume", action="store_true", help="Skip sidecars already verified on disk")
