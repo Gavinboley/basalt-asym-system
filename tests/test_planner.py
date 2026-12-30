@@ -403,6 +403,11 @@ class TestBasaltAsymPlanner(unittest.TestCase):
                 ap.extract_expert_sidecar(pack, target, 0.5, extent_bytes=4096, dry_run=False, reserve_free_bytes=0)
             self.assertEqual(pack_path.read_bytes(), orig)
 
+    def test_default_extent_size_is_64_mib(self) -> None:
+        exts = ap.plan_strided_extents(4 * ap.GIB, 0.5)
+        self.assertEqual(len(exts), 32)
+        self.assertTrue(all(length == 64 * ap.MIB for _, length in exts))
+
     def test_optional_real_basalt_pack_header_sanity(self) -> None:
         real_pack = os.environ.get("BASALT_TEST_PACK")
         if not real_pack or not Path(real_pack).is_file():

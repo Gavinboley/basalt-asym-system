@@ -1,8 +1,8 @@
-From d9ea982b63dc5c0b34bbc81795f2cce7d7b74f80 Mon Sep 17 00:00:00 2001
+From 15e36d9d7830d21929ce849abe9c787b83ccd240 Mon Sep 17 00:00:00 2001
 From: Gavin Boley <gavinboley@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 08:14:05 -0600
-Subject: [PATCH 4/6] tools: add sidecar.py to extract and verify BASALTPL and
- BASALTXS sidecars
+Subject: [PATCH 04/10] tools: add sidecar.py to extract and verify BASALTPL
+ and BASALTXS sidecars
 
 ---
  tools/sidecar.py      | 383 ++++++++++++++++++++++++++++++++++++++++++
@@ -13,7 +13,7 @@ Subject: [PATCH 4/6] tools: add sidecar.py to extract and verify BASALTPL and
 
 diff --git a/tools/sidecar.py b/tools/sidecar.py
 new file mode 100644
-index 0000000..aa71978
+index 000000000..aa7197845
 --- /dev/null
 +++ b/tools/sidecar.py
 @@ -0,0 +1,383 @@
@@ -402,7 +402,7 @@ index 0000000..aa71978
 +    sys.exit(main())
 diff --git a/tools/test_sidecar.py b/tools/test_sidecar.py
 new file mode 100644
-index 0000000..2065f90
+index 000000000..2065f90d8
 --- /dev/null
 +++ b/tools/test_sidecar.py
 @@ -0,0 +1,93 @@

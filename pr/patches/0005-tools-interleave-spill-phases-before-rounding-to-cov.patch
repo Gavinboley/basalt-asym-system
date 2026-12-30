@@ -1,7 +1,7 @@
-From 2f05da0b729487699534487b1c5c5e845853bc2a Mon Sep 17 00:00:00 2001
+From 54df27ba5b3ce92ba27e80a1bd18ba7461593772 Mon Sep 17 00:00:00 2001
 From: jemo19 <31969050+jemo19@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 11:03:55 -0700
-Subject: [PATCH 5/6] tools: interleave spill phases before rounding to cover
+Subject: [PATCH 05/10] tools: interleave spill phases before rounding to cover
  uneven sections
 
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 5/6] tools: interleave spill phases before rounding to cover
  2 files changed, 28 insertions(+), 3 deletions(-)
 
 diff --git a/tools/sidecar.py b/tools/sidecar.py
-index aa71978..5b499a3 100644
+index aa7197845..5b499a375 100644
 --- a/tools/sidecar.py
 +++ b/tools/sidecar.py
 @@ -116,7 +116,13 @@ def plan_extents(
@@ -41,7 +41,7 @@ index aa71978..5b499a3 100644
      extents: list[tuple[int, int]] = []
      for idx in chosen:
 diff --git a/tools/test_sidecar.py b/tools/test_sidecar.py
-index 2065f90..2367a23 100644
+index 2065f90d8..2367a23f5 100644
 --- a/tools/test_sidecar.py
 +++ b/tools/test_sidecar.py
 @@ -76,6 +76,24 @@ class SidecarTest(unittest.TestCase):

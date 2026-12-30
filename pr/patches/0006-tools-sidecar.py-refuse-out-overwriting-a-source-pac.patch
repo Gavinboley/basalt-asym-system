@@ -1,8 +1,8 @@
-From 70050de0f4adcfadb850276e2f2c6ecfe7c27a76 Mon Sep 17 00:00:00 2001
+From 2eef773c3405c2660e8ad0fd575fa3ff29b371ed Mon Sep 17 00:00:00 2001
 From: Gavin Boley <gavinboley@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 18:17:33 -0600
-Subject: [PATCH 6/6] tools/sidecar.py: refuse --out overwriting a source pack
- part
+Subject: [PATCH 06/10] tools/sidecar.py: refuse --out overwriting a source
+ pack part
 
 Validate --out (and its staging .part path) against all files in m.parts
 via os.path.samefile before writing in write_ple and write_spill, so
@@ -15,7 +15,7 @@ the pack. Add regression tests in tools/test_sidecar.py.
  2 files changed, 65 insertions(+), 2 deletions(-)
 
 diff --git a/tools/sidecar.py b/tools/sidecar.py
-index 5b499a3..cf875b2 100644
+index 5b499a375..cf875b263 100644
 --- a/tools/sidecar.py
 +++ b/tools/sidecar.py
 @@ -51,6 +51,16 @@ def _sync(f) -> None:
@@ -54,7 +54,7 @@ index 5b499a3..cf875b2 100644
      tmp = out.with_suffix(out.suffix + ".part")
      try:
 diff --git a/tools/test_sidecar.py b/tools/test_sidecar.py
-index 2367a23..134fd14 100644
+index 2367a23f5..134fd143c 100644
 --- a/tools/test_sidecar.py
 +++ b/tools/test_sidecar.py
 @@ -3,6 +3,7 @@

@@ -1,0 +1,173 @@
+From 94b8c747bef9bea4967c7bddf65f4b07560ec064 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:13:03 -0600
+Subject: [PATCH 08/10] mistral5: wire --expert-spill-path into PromptFileRing
+
+---
+ src/models/mistral5/mistral5.cmake            |  2 +-
+ src/models/mistral5/prompt_file_ring.cpp      | 12 +++-
+ src/models/mistral5/prompt_file_ring.hpp      |  3 +
+ src/models/mistral5/prompt_file_ring_test.cpp | 60 +++++++++++++++++++
+ src/models/mistral5/prompt_files.cpp          |  4 +-
+ 5 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/mistral5/mistral5.cmake b/src/models/mistral5/mistral5.cmake
+index ffa14f569..77db57f23 100644
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -129,7 +129,7 @@ if(BUILD_TESTING)
+   basalt_embed_manifest(mistral5_prompt_peer_ping_test)
+   basalt_cpu_test(NAME mistral5_prompt_peer_ping_test COMMAND mistral5_prompt_peer_ping_test)
+   add_executable(mistral5_prompt_file_ring_test src/models/mistral5/prompt_file_ring_test.cpp
+-    src/models/mistral5/prompt_file_ring.cpp src/core/file_reads.cpp)
++    src/models/mistral5/prompt_file_ring.cpp src/core/file_reads.cpp src/core/sidecar.cpp)
+   target_include_directories(mistral5_prompt_file_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   target_compile_definitions(mistral5_prompt_file_ring_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+   target_link_libraries(mistral5_prompt_file_ring_test PRIVATE platform warnings Threads::Threads)
+diff --git a/src/models/mistral5/prompt_file_ring.cpp b/src/models/mistral5/prompt_file_ring.cpp
+index 88bff6845..fff37ec0d 100644
+--- a/src/models/mistral5/prompt_file_ring.cpp
++++ b/src/models/mistral5/prompt_file_ring.cpp
+@@ -12,15 +12,23 @@ int PromptFileRing::banks_in(uint64_t room, uint64_t largest) {
+ }
+ 
+ bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err) {
++    return open(path, fd, {}, 0, end, nullptr, host, banks, largest, err);
++}
++
++bool PromptFileRing::open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
++                          uint64_t section_bytes, const uint8_t* section_sha256, uint8_t* host, int banks, uint64_t largest,
++                          std::string& err) {
+     close();
+     if (!host || banks < 1 || reinterpret_cast<uintptr_t>(host) % kAlign != 0) {
+         err = "no aligned banks for the file reads";
+         return false;
+     }
+     auto reads = std::make_unique<core::FileReads>();
+-    if (!reads->open(path, fd, err, platform::FileCache::BypassOnLinux)) return false;
++    if (!reads->open(path, fd, spill_paths, section_offset, section_bytes, section_sha256, err,
++                     platform::FileCache::BypassOnLinux))
++        return false;
+     states_ = std::make_unique<core::FileReads::ReadState[]>((size_t) banks * kBatch);
+-    host_ = host, banks_ = banks, stride_ = stride(largest), end_ = end;
++    host_ = host, banks_ = banks, stride_ = stride(largest), end_ = section_offset + section_bytes;
+     reads_ = std::move(reads);
+     return true;
+ }
+diff --git a/src/models/mistral5/prompt_file_ring.hpp b/src/models/mistral5/prompt_file_ring.hpp
+index fe011f053..8002ac78b 100644
+--- a/src/models/mistral5/prompt_file_ring.hpp
++++ b/src/models/mistral5/prompt_file_ring.hpp
+@@ -54,6 +54,9 @@ public:
+     /// `path` is the pack, `fd` a descriptor of it, `end` where its experts end. `host` holds bytes(largest, banks) on a kAlign
+     /// boundary and stays the caller's: it may go once the ring is closed.
+     bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err);
++    bool open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
++              uint64_t section_bytes, const uint8_t* section_sha256, uint8_t* host, int banks, uint64_t largest,
++              std::string& err);
+     bool is_open() const { return reads_ != nullptr; }
+     /// Whether an open ring's reads go around the file cache.
+     bool unbuffered() const { return reads_->unbuffered(); }
+diff --git a/src/models/mistral5/prompt_file_ring_test.cpp b/src/models/mistral5/prompt_file_ring_test.cpp
+index d2bfd2499..26fa1c05a 100644
+--- a/src/models/mistral5/prompt_file_ring_test.cpp
++++ b/src/models/mistral5/prompt_file_ring_test.cpp
+@@ -2,6 +2,7 @@
+ // ahead of their layers and never from a bank read into again too early (no GPU).
+ #include "models/mistral5/prompt_file_ring.hpp"
+ 
++#include "basalt/core/sidecar.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "basalt/platform/memory.hpp"
+ 
+@@ -323,6 +324,64 @@ void test_failures(const std::string& path, int fd) {
+     whole_pass(ring, card, good);
+ }
+ 
++void test_spill_sidecar(const std::string& path, int fd) {
++    using basalt::core::ExpertSidecarExtent;
++    using basalt::core::ExpertSidecarHeader;
++    using basalt::core::kExpertSidecarMagic;
++    using basalt::core::kSidecarAlign;
++    using basalt::core::kSidecarVersion;
++
++    const std::string sc_path = std::string(BASALT_TEST_TMPDIR) + "/mistral5_prompt_file_ring_test.basaltxs";
++    const uint64_t aligned = g_file.size() / kSidecarAlign * kSidecarAlign;
++    const uint64_t half = (aligned / 2) / kSidecarAlign * kSidecarAlign;
++    const std::vector<ExpertSidecarExtent> exts = {
++        {0, half / 2 / kSidecarAlign * kSidecarAlign, kSidecarAlign},
++        {half, half / 2 / kSidecarAlign * kSidecarAlign, kSidecarAlign + half / 2 / kSidecarAlign * kSidecarAlign},
++    };
++    std::vector<uint8_t> buf(kSidecarAlign, 0);
++    ExpertSidecarHeader hdr{};
++    std::memcpy(hdr.magic, kExpertSidecarMagic, sizeof hdr.magic);
++    hdr.version = kSidecarVersion;
++    hdr.n_extents = (uint32_t) exts.size();
++    hdr.source_bytes = g_file.size();
++    hdr.data_offset = kSidecarAlign;
++    std::memcpy(buf.data(), &hdr, sizeof hdr);
++    std::memcpy(buf.data() + sizeof hdr, exts.data(), exts.size() * sizeof(ExpertSidecarExtent));
++    for (const ExpertSidecarExtent& e : exts)
++        buf.insert(buf.end(), g_file.begin() + (ptrdiff_t) e.section_offset,
++                   g_file.begin() + (ptrdiff_t) (e.section_offset + e.length));
++
++    std::FILE* f = std::fopen(sc_path.c_str(), "wb");
++    const bool written = f && std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
++    if (f) std::fclose(f);
++    CHECK(written);
++    if (written) {
++        const Banks host(PromptFileRing::kBanks);
++        PromptFileRing ring;
++        std::string err;
++        CHECK(ring.open(path, fd, {sc_path}, 0, g_file.size(), nullptr, host.host, PromptFileRing::kBanks, kLargest, err));
++        if (ring.is_open()) {
++            std::mt19937 rng(12);
++            Card card(Lag::Random);
++            whole_pass(ring, card, make_plan(rng, {20, 8, 12, 24, 9, 6}));
++            whole_pass(ring, card, make_plan(rng, {24, 24, 24, 24, 24, 24}));
++        }
++        ring.close();
++
++        // A stale byte in the sidecar must be rejected on open.
++        buf[kSidecarAlign + 17] ^= 0xff;
++        std::FILE* fb = std::fopen(sc_path.c_str(), "wb");
++        if (fb) {
++            (void) std::fwrite(buf.data(), 1, buf.size(), fb);
++            std::fclose(fb);
++        }
++        err.clear();
++        CHECK(!ring.open(path, fd, {sc_path}, 0, g_file.size(), nullptr, host.host, PromptFileRing::kBanks, kLargest, err));
++        CHECK(!err.empty());
++    }
++    std::remove(sc_path.c_str());
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -341,6 +400,7 @@ int main() {
+         test_read_ahead(path, fd);
+         test_left_pass(path, fd);
+         test_failures(path, fd);
++        test_spill_sidecar(path, fd);
+     }
+     if (fd >= 0) basalt::platform::close_fd(fd);
+     std::remove(path.c_str());
+diff --git a/src/models/mistral5/prompt_files.cpp b/src/models/mistral5/prompt_files.cpp
+index bbd89d395..07736705a 100644
+--- a/src/models/mistral5/prompt_files.cpp
++++ b/src/models/mistral5/prompt_files.cpp
+@@ -93,7 +93,9 @@ void PromptPath::open_files() {
+     if (ok) {
+         uint8_t* host = static_cast<uint8_t*>(file_pin_);
+         if (const uint64_t in = reinterpret_cast<uintptr_t>(host) % PromptFileRing::kAlign) host += PromptFileRing::kAlign - in;
+-        ok = file_ring_.open(experts.path, m_.fd(), experts.offset + experts.bytes, host, banks, largest, why);
++        const auto* sec = m_.pack().file.find("experts");
++        ok = file_ring_.open(experts.path, m_.fd(), m_.flags().expert_spill_paths, experts.offset, experts.bytes,
++                             sec ? sec->sha256 : nullptr, host, banks, largest, why);
+     }
+     if (!ok) {
+         close_files();
+-- 
+2.53.0
+

@@ -21,9 +21,9 @@ flowchart LR
     end
 
     subgraph L3["Layer 3: Upstream Basalt PR (feat/asym-nvme-spill-and-ple)"]
-        C1["platform::MultiDirectFile + JswqScheduler<br/>Per-drive worker actor (io_uring & Win32 IOCP)<br/>Zero-overhead single-drive passthrough"]
-        C2["core::sidecar + core::FileReads<br/>BASALTPL / BASALTXS validation<br/>--expert-spill-path JSWQ dispatch"]
-        C3["ngram::PleReader + core::PrefetchBudgetTracker<br/>--ple-path isolated direct I/O<br/>Compute-shadow k_budget (h* = 0)"]
+        C1["platform::MultiDirectFile + JswqScheduler<br/>Per-drive worker actor (io_uring & Win32 IOCP)<br/>Batched submit_batch() & zero-overhead passthrough"]
+        C2["core::sidecar + core::FileReads<br/>BASALTPL / BASALTXS + open-time spot check<br/>--expert-spill-path JSWQ (ExpertTier + Prompt rings)"]
+        C3["ngram::PleReader + tools/sidecar.py<br/>--ple-path isolated direct I/O (mapped_elsewhere=false)<br/>64 MiB default extents, interleaved multi-drive phases"]
         C1 --> C2
         C2 --> C3
     end
@@ -76,7 +76,7 @@ Both formats are defined in `include/basalt/core/sidecar.hpp` and written/verifi
 ## Threading & Platform I/O Safety
 
 - **Single-Drive Fast Path:** When `--expert-spill-path` is unset, `MultiDirectFile` forwards `submit`, `submit_batch`, `wait`, and `wake` straight to the single `DirectFile` with zero extra threads, zero locks, and zero behavior change.
-- **Per-Drive Actor Model (Multi-Drive):** When secondary spill sidecars are attached, `MultiDirectFile` spawns one owner worker thread per backing `DirectFile`. Only that drive's worker calls `submit_batch()` and `wait()` (preserving Linux `io_uring`'s single-owner ring invariant and Windows IOCP overlapped safety), while callers enqueue `ReadRequest`s to each drive's inbox with coalesced `DirectFile::wake()` notifications (`eventfd` on Linux, `PostQueuedCompletionStatus` on Windows).
+- **Per-Drive Actor Model (Multi-Drive):** When secondary spill sidecars are attached, `MultiDirectFile` spawns one owner worker thread per backing `DirectFile`. Only that drive's worker calls `submit_batch()` and `wait()` (preserving Linux `io_uring`'s single-owner ring invariant and Windows IOCP overlapped safety), while `MultiDirectFile::submit_batch()` groups a wave's `ReadRequest`s per drive under a single scheduling lock and pushes each drive's entire sub-batch with at most one coalesced `DirectFile::wake()` (`eventfd` on Linux, `PostQueuedCompletionStatus` on Windows).
 - **Active-Time JSWQ EMA:** Each drive accumulates active busy microseconds across bursts and emits an EMA throughput update once `window_active_us >= 2000 us`, avoiding both idle-gap deflation and short-tail burst spikes.
 - **Isolated PLE Direct I/O (`mapped_elsewhere = false`):** When `--ple-path` points to a separate file not memory-mapped by the model loader, `PleReader` opens it with `mapped_elsewhere = false` so Windows NTFS uses unbuffered overlapped `FILE_FLAG_NO_BUFFERING` without page-cache contention or NTFS single-stream serialization.
 

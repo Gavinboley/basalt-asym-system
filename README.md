@@ -18,7 +18,7 @@ Running large MoE packs (`45–160 GB`) on consumer machines with `32–64 GiB` 
 
 ## PCIe 5.0, Dual PCIe 5.0, 3–4 NVMe Boards & Server Scaling (Theoretical Model)
 
-Basalt's `FileReads` / `MultiDirectFile` engine scales queue depth dynamically across drives (`min(256, 32 * drives)` across up to 16 drives: 1→32, 2→64, 3→96, 4→128, 8–16→256) with bounded staging memory, and `asym_planner.py` supports staggered multi-drive `BASALTXS` phase offsets (`--phase-index` / `--num-phases`) so partial sidecars on 3–4+ NVMe boards maximize union coverage instead of duplicating the same extents.
+Basalt's `FileReads` / `MultiDirectFile` engine scales queue depth dynamically across drives (`min(256, 96 * drives)` across up to 16 drives: 1→96, 2→192, 3+→256) with bounded staging memory, batched per-drive `submit_batch()` inbox/wake dispatch, and interleaved multi-drive `BASALTXS` phase offsets (`--phase-index` / `--num-phases`) so partial sidecars on 3–4+ NVMe boards maximize distinct union coverage instead of duplicating the same extents.
 
 - **2 drives (Dual PCIe 5.0 `28.2 GB/s` or Gen5+Gen4 `20.5 GB/s`):** Consumer sweet spot. Dual Gen5 hides all `m = 10` typical Hy4-flash misses behind layer compute (`k_budget = 10`, analytical `14.9 tok/s` vs `16.26 tok/s` compute ceiling).
 - **3–4 drives (enthusiast 3-M.2 / rare 4-M.2 HEDT boards):** Reaches `34.6–56.3 GB/s` (`k_budget = 13–21`), hiding full cold `m = 16/16` streams and unlocking `+77%` to `+167%` over equal-stripe RAID 0 on mixed-generation drives.
@@ -101,6 +101,17 @@ python3 asym_planner.py verify /path/to/model.basalt \
 ```
 
 Rollback is instant and lossless: simply delete the `.basaltpl` / `.basaltxs` sidecar files and remove `--ple-path` / `--expert-spill-path`. Your source `.basalt` pack was never modified.
+
+---
+
+## Verified Hardware & Windows Tuning Findings
+
+Measured on Windows x64 CUDA 13.5 Blackwell (`sm_120`, 16 GB VRAM, 32 GiB DDR5, PCIe 4.0 + PCIe 3.0 dual NVMe) with SSD-spilled DeepSeek-V4.1-Flash (763B UD-IQ1_M) and Mistral-5-Nano (95B-A7B MXFP4):
+
+- **Use `64–128 MiB` extent strides (`--extent-mib 64` default):** MoE experts are typically `3–9 MiB` each, and `FileReads` streams `256 KiB` aligned pieces that must lie within a single mirrored extent to dispatch to a secondary drive. Raising `--extent-mib` from `4 MiB` to `64 MiB` cuts boundary-straddling misses `16×` (`6.25% → 0.39%`), shrinks the extent table `16×`, and keeps whole experts and multi-expert sequential prompt reads contiguous on secondary NVMe (measured `+30.4%` `pp16384` prefill `619 → 807 t/s` and `+25.6%–31.7%` decode `8.2 → 10.3–10.8 tok/s` on DeepSeek-V4.1-Flash).
+- **Never run Basalt at Windows `IoPriorityLow` (`ProcessIoPriority = 1`):** Windows Task Scheduler defaults (`Priority = 7`) and low-I/O wrappers lower `ProcessIoPriority` to `IoPriorityLow`, which silently throttles Windows `stornvme` Dual-NVMe `DirectFile` reads by **`3.6×`** (`19 tok/s → 6.4 tok/s` on SSD-spilled MoE). Keep `ProcessIoPriority = Normal (2)`; pairing `BELOW_NORMAL_PRIORITY_CLASS` CPU priority with `IoPriorityNormal` preserves desktop responsiveness without throttling NVMe queues.
+- **Check NVMe PCIe lane topology:** Place both NVMe drives on direct CPU M.2 root ports rather than sharing a chipset `x4` uplink so both drives saturate concurrently (`B_1 + B_2`).
+- **Bound Windows NTFS system file cache on tight-RAM hosts:** On `32 GiB` systems, buffered primary-pack reads (`FileCache::BypassOnLinux`) can grow the Windows system file cache and squeeze RAM-resident experts. Capping the system file cache (`SetSystemFileCacheSize`, e.g. `512 MiB` ceiling) keeps RAM headroom predictable alongside unbuffered (`FILE_FLAG_NO_BUFFERING`) secondary sidecars.
 
 ---
 

@@ -1,0 +1,70 @@
+From 1ab3bcc14624d8209386a473495b2581c0121424 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:14:56 -0600
+Subject: [PATCH 10/10] tools/sidecar.py: raise default --extent-mib from 4 to
+ 64
+
+---
+ tools/sidecar.py      |  6 +++---
+ tools/test_sidecar.py | 14 ++++++++++++++
+ 2 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/tools/sidecar.py b/tools/sidecar.py
+index cf875b263..f67e86647 100644
+--- a/tools/sidecar.py
++++ b/tools/sidecar.py
+@@ -104,7 +104,7 @@ def find_ple(m: M.ModelFile) -> PleSpec | None:
+ def plan_extents(
+     section_bytes: int,
+     ratio: float,
+-    extent_bytes: int = 4 << 20,
++    extent_bytes: int = 64 << 20,
+     phase_index: int = 0,
+     num_phases: int = 1,
+ ) -> list[tuple[int, int]]:
+@@ -200,7 +200,7 @@ def write_spill(
+     pack: str,
+     out_path: str,
+     ratio: float = 0.5,
+-    extent_bytes: int = 4 << 20,
++    extent_bytes: int = 64 << 20,
+     phase_index: int = 0,
+     num_phases: int = 1,
+ ) -> tuple[int, list[tuple[int, int]]]:
+@@ -349,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
+     p_sp.add_argument("pack")
+     p_sp.add_argument("--out", required=True)
+     p_sp.add_argument("--ratio", type=float, default=0.5, help="fraction of experts to mirror, in (0, 1] (default 0.5)")
+-    p_sp.add_argument("--extent-mib", type=int, default=4, help="extent stride size in MiB (default 4)")
++    p_sp.add_argument("--extent-mib", type=int, default=64, help="extent stride size in MiB (default 64)")
+     p_sp.add_argument("--phase", default="0/1", help="staggered phase INDEX/TOTAL across secondary drives (default 0/1)")
+     p_sp.add_argument("--no-verify", action="store_true")
+ 
+diff --git a/tools/test_sidecar.py b/tools/test_sidecar.py
+index 134fd143c..da1f05a9b 100644
+--- a/tools/test_sidecar.py
++++ b/tools/test_sidecar.py
+@@ -159,6 +159,20 @@ class SidecarTest(unittest.TestCase):
+         S.write_spill(str(pack), str(sp_out), ratio=0.5, extent_bytes=4096)
+         S.verify_spill(str(pack), str(sp_out))
+ 
++    def test_default_extent_size_is_64_mib(self) -> None:
++        exts = S.plan_extents(4 << 30, 0.5)
++        self.assertEqual(len(exts), 32)
++        self.assertTrue(all(length == (64 << 20) for _, length in exts))
++        self.assertEqual(sum(length for _, length in exts), 2 << 30)
++
++        pack = self.tmp / "small.basalt"
++        _make_pack(pack, experts_bytes=16 * 4096)
++        sp_out = self.tmp / "small.basaltxs"
++        self.assertEqual(S.main(["spill", str(pack), "--out", str(sp_out)]), 0)
++        n_ext, cov = S.verify_spill(str(pack), str(sp_out))
++        self.assertEqual(n_ext, 1)
++        self.assertEqual(cov, 8 * 4096)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.53.0
+

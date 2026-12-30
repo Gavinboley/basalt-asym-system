@@ -1,0 +1,46 @@
+From f9ab0cfdac689bf52c6135113a6d9b836aaf0803 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:26:03 -0600
+Subject: [PATCH 07/10] deepseek41, hy4flash: pass backing_fd=-1 before
+ mapped_elsewhere in PleReader::open
+
+PleReader::open takes (..., int backing_fd = -1, bool mapped_elsewhere = true).
+Passing engram_mapped directly as the 8th argument implicitly widened bool true
+to int backing_fd = 1 (stdout), leaving mapped_elsewhere at its default and
+failing direct reads against stdout (pread on Linux / Windows error 231 "All
+pipe instances are busy"). Pass /*backing_fd=*/-1 explicitly before
+engram_mapped at both Engram call sites, matching qwen4exp.
+---
+ src/models/deepseek41/model.cpp | 2 +-
+ src/models/hy4flash/model.cpp   | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
+index 8f72b059b..016f4a321 100644
+--- a/src/models/deepseek41/model.cpp
++++ b/src/models/deepseek41/model.cpp
+@@ -192,7 +192,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+                 err = "not enough RAM for --ple-row-cache";
+                 return false;
+             }
+-            if (!engram_->open(engram_path, engram_off, e.rows, 256, cache_rows, err, e.row_bytes, engram_mapped)) return false;
++            if (!engram_->open(engram_path, engram_off, e.rows, 256, cache_rows, err, e.row_bytes, /*backing_fd=*/-1, engram_mapped)) return false;
+         }
+     } else if (!tiers_.ple_path.empty()) {
+         basalt::log::warn("basalt deepseek41", "--ple-path ignored: this pack has no Engram table");
+diff --git a/src/models/hy4flash/model.cpp b/src/models/hy4flash/model.cpp
+index 66191f454..c08717530 100644
+--- a/src/models/hy4flash/model.cpp
++++ b/src/models/hy4flash/model.cpp
+@@ -639,7 +639,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
+                                   reads, err) ||
+                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                 return {model::Status::Error, "hy4flash: " + err};
+-        } else if (!engram_->open(engram_path, engram_off, e.rows, 256, 1 << 20, err, e.row_bytes, engram_mapped)) {
++        } else if (!engram_->open(engram_path, engram_off, e.rows, 256, 1 << 20, err, e.row_bytes, /*backing_fd=*/-1, engram_mapped)) {
+             return {model::Status::Error, "hy4flash: " + err};
+         }
+     } else if (!req.ple_path.empty()) {
+-- 
+2.53.0
+

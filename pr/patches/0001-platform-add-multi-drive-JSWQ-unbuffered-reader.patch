@@ -1,7 +1,7 @@
-From bfcbbbe05c92b271e92f5f5142b84c5a4068d280 Mon Sep 17 00:00:00 2001
+From e4a7d682816a50d802565a1a15bba885ddb1f0d0 Mon Sep 17 00:00:00 2001
 From: Gavin Boley <gavinboley@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 08:13:49 -0600
-Subject: [PATCH 1/6] platform: add multi-drive JSWQ unbuffered reader
+Subject: [PATCH 01/10] platform: add multi-drive JSWQ unbuffered reader
 
 ---
  cmake/platform.cmake                          |   1 +
@@ -15,7 +15,7 @@ Subject: [PATCH 1/6] platform: add multi-drive JSWQ unbuffered reader
  create mode 100644 tests/platform/multi_direct_file_test.cpp
 
 diff --git a/cmake/platform.cmake b/cmake/platform.cmake
-index 27b42f5..5c0879b 100644
+index 27b42f531..5c0879b1f 100644
 --- a/cmake/platform.cmake
 +++ b/cmake/platform.cmake
 @@ -64,6 +64,7 @@ add_library(platform STATIC
@@ -27,10 +27,10 @@ index 27b42f5..5c0879b 100644
    ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
    ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
 diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
-index 6d32296..b9b7cff 100644
+index 067f85800..5a05e4ee6 100644
 --- a/cmake/tests_host.cmake
 +++ b/cmake/tests_host.cmake
-@@ -65,7 +65,7 @@ endif()
+@@ -69,7 +69,7 @@ endif()
  
  # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
  # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
@@ -41,7 +41,7 @@ index 6d32296..b9b7cff 100644
    target_include_directories(platform_${_t} PRIVATE include)
 diff --git a/include/basalt/platform/multi_direct_file.hpp b/include/basalt/platform/multi_direct_file.hpp
 new file mode 100644
-index 0000000..fe521dd
+index 000000000..fe521ddcc
 --- /dev/null
 +++ b/include/basalt/platform/multi_direct_file.hpp
 @@ -0,0 +1,145 @@
@@ -192,7 +192,7 @@ index 0000000..fe521dd
 +}  // namespace basalt::platform
 diff --git a/src/platform/multi_direct_file.cpp b/src/platform/multi_direct_file.cpp
 new file mode 100644
-index 0000000..9abf3fb
+index 000000000..9abf3fb77
 --- /dev/null
 +++ b/src/platform/multi_direct_file.cpp
 @@ -0,0 +1,516 @@
@@ -714,7 +714,7 @@ index 0000000..9abf3fb
 +}  // namespace basalt::platform
 diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
 new file mode 100644
-index 0000000..118911f
+index 000000000..118911f94
 --- /dev/null
 +++ b/tests/platform/multi_direct_file_test.cpp
 @@ -0,0 +1,517 @@

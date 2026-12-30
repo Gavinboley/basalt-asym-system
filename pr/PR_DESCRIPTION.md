@@ -5,15 +5,15 @@ Adds model-agnostic asymmetric multi-NVMe expert-spill reading, isolated PLE/Eng
 1. **Platform (`platform::MultiDirectFile` + `platform::JswqScheduler`):**
    - Adds a multi-drive unbuffered async reader composing existing `platform::DirectFile` (POSIX `O_DIRECT` + `io_uring`/pread pool and Windows `FILE_FLAG_NO_BUFFERING` + IOCP).
    - Zero-overhead single-file passthrough when no secondary paths are configured (default).
-   - When secondary files are attached, dispatches each aligned read across covering drives via Join-Shortest-Weighted-Queue (`argmin_i ((in_flight_i + req_bytes) / bw_i)`) with an active-time EMA bandwidth estimator, per-drive worker thread ownership, coalesced `wake()` notifications, and automatic drive demotion/recovery on I/O failures.
+   - When secondary files are attached, dispatches each aligned read across covering drives via Join-Shortest-Weighted-Queue (`argmin_i ((in_flight_i + req_bytes) / bw_i)`) with an active-time EMA bandwidth estimator, per-drive worker thread ownership, batched per-drive `submit_batch()` inbox/wake dispatch, and automatic drive demotion/recovery on I/O failures.
 2. **Core (`core::sidecar`, `core::FileReads`):**
    - Adds validated little-endian 4096-aligned sidecar formats (`BASALTPL` for PLE/Engram tables, `BASALTXS` for partial or full expert-section extents, plus headerless exact-size fallbacks) with magic, version, alignment, bounds, SHA-256, and live spot-check byte verification against the pack on open (fail fast via `basalt::log::error`, never silently serve mismatched bytes).
    - Extends `core::FileReads::open` to attach validated `--expert-spill-path` sidecars, scale queue depth per drive, and expose `drive_count()`, `effective_bw_bps()`, and `drive_stats()`.
 3. **CLI, Config Schema, N-Gram, Models & Tools:**
    - Adds `--ple-path <file>` and `--expert-spill-path <p1,p2,...>` in `data/flags.toml` (regenerated `flag_table.inc`, `flag_help.inc`, `docs/configuration/basalt_config.schema.json`, `docs/configuration/index.md`). Both work identically via CLI and `basalt_config.json` v2.
    - Adds `mapped_elsewhere` parameter (default `true`) to `ngram::PleReader::open` so an isolated `--ple-path` sidecar opens with `mapped_elsewhere = false` (enabling unbuffered overlapped reads on Windows without NTFS mapped-view serialization).
-   - Wires `--ple-path` into `qwen4exp`, `hy4flash`, and `deepseek41` (Direct and RAM modes) and `--expert-spill-path` into `core::ExpertTier` (`hy4flash`, `deepseek41`, `mistral5`, `ernie55`, `glm5next`, `gemma4`) plus `hy4flash::SessionRing` and `deepseek41` prefill readers (`prefill_ffn_stq.cpp` and `prefill_ffn_ahead.cpp`).
-   - Adds `tools/sidecar.py` (and `tools/test_sidecar.py`) to inspect packs and extract/verify `BASALTPL` and `BASALTXS` sidecars.
+   - Wires `--ple-path` into `qwen4exp`, `hy4flash`, and `deepseek41` (Direct and RAM modes) and `--expert-spill-path` into `core::ExpertTier` (`hy4flash`, `deepseek41`, `mistral5`, `ernie55`, `glm5next`, `gemma4`) plus `hy4flash::SessionRing`, `mistral5::PromptFileRing`, and `deepseek41` prefill readers (`prefill_ffn_stq.cpp` and `prefill_ffn_ahead.cpp`).
+   - Adds `tools/sidecar.py` (and `tools/test_sidecar.py`) to inspect packs and extract/verify `BASALTPL` and `BASALTXS` sidecars (defaulting to `--extent-mib 64` so multi-MiB MoE experts avoid extent-boundary straddling).
 
 ## Why
 
@@ -48,8 +48,8 @@ Full native Windows x64 CUDA 13.5 Blackwell (`sm_120`, MSVC 14.44) engine build 
 
 ## Benchmark conditions
 
-- Candidate revision: `70050de0f4` (6 clean commits on top of `8a25f34561`); GPU `basalt-bench` measured on the full Windows CUDA 13.5 build (`ce5acf48e4`, identical engine code prior to replacing `<chrono>` with `basalt/platform/clock.hpp` in `multi_direct_file.cpp`).
-- Baseline revision: `8a25f34561` (`origin/main`); single-NVMe vs dual-NVMe compared on the same candidate build with `--expert-spill-path` omitted vs set.
+- Candidate revision: `1ab3bcc146` (10 clean commits on top of `a6767556a3`); GPU `basalt-bench` measured on the full Windows CUDA 13.5 build (`ce5acf48e4`, prior to follow-up `PleReader::open` `backing_fd`, `mistral5::PromptFileRing` spill wiring, `submit_batch` batching, and `sidecar.py` defaults).
+- Baseline revision: `a6767556a3` (`origin/main`); single-NVMe vs dual-NVMe compared on the same candidate build with `--expert-spill-path` omitted vs set.
 - Command and configuration:
   - `pp16384`: `basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt -p 16384 --seed 1 -- --resident-budget-gib 5 --ram-reserve-mib 5120 --pool-workers 12 --kv fp8 --vision --spec 8 --max-context 262144` (baseline: omitted `--expert-spill-path`; candidate: `--expert-spill-path <D: 80% BASALTXS sidecar>`).
   - `tg conv`: `basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt -t conv --seed 1 -- --resident-budget-gib 6 --ram-reserve-mib 4096 --max-context 32768 --kv fp8 --vision --spec 8` (omitted vs `--expert-spill-path <D: 80% BASALTXS sidecar>`, plus `budget=4 --ram-reserve-mib 5120`).
@@ -60,13 +60,14 @@ Full native Windows x64 CUDA 13.5 Blackwell (`sm_120`, MSVC 14.44) engine build 
 
 ## Tests run
 
-Every commit builds cleanly; all host C++ tests, Windows MSVC `/W4 /WX` checks, full CUDA 13.5 Blackwell engine build, and all `ci.yml` lint and Python gates pass on `70050de0f4`:
+Every commit builds cleanly; all host C++ tests, Windows MSVC `/W4 /WX` checks, full CUDA 13.5 Blackwell engine build, and all `ci.yml` lint and Python gates pass on `1ab3bcc146`:
 
 - **Linux (`g++ -std=c++20 -O2 -Wall -Wextra -Werror`) — verified per commit on ext4:**
   - `platform_multi_direct_file_test`: **PASS** (JSWQ convergence across 13:7, 2:1, 4:1, 4:2:1 heterogeneous ratios with jitter, trailing-completion active-time EMA, demotion/recovery, single-file passthrough, 3-drive mirror/extent parity)
   - `asym_sidecar_test`: **PASS** (`BASALTPL` + `BASALTXS` headers, SHA-256 mismatch rejection, truncation, unaligned/overlapping/out-of-bounds extents, spot-check failure reasons, headerless fallbacks)
   - `file_reads_test`: **PASS** (single-file tests + 3-file `BASALTXS` partial extent & full-mirror JSWQ parity, 96-per-drive queue depth cap)
   - `ple_sidecar_test`: **PASS** (row widths 90/96/144/160/170/320, `BASALTPL` + headerless sidecar bit-exact parity vs monolithic pack, `mapped_elsewhere=false`)
+  - `mistral5_prompt_file_ring_test`: **PASS** (`-O2 -Werror` & ThreadSanitizer; single-file + `BASALTXS` partial sidecar + stale-byte rejection)
 - **Windows x64 (`MSVC 14.44 /std:c++20 /O2 /W4 /WX` + CUDA 13.5 `sm_120`):**
   - Full `basalt.exe` + `basalt-bench.exe` CUDA 13.5 engine build & `basalt doctor`: **PASS** (`no problems found`)
   - All host C++ tests (`platform_multi_direct_file_test`, `asym_sidecar_test`, `file_reads_test`, `ple_sidecar_test`) and `clock.hpp` MSVC `/W4 /WX` compile: **PASS**
@@ -80,7 +81,7 @@ Every commit builds cleanly; all host C++ tests, Windows MSVC `/W4 /WX` checks, 
   - `tools/flags/gen.py --check`: **ok**
   - `tools/check_model_layering.sh` & `tools/check_model_layering.py`: **ok**
   - `python3 tools/test_flag_table.py`: **5/5 OK**
-  - `python3 tools/test_sidecar.py`: **7/7 OK** (Linux & Windows NTFS, including self/multi-part/symlink `--out` overwrite protection)
+  - `python3 tools/test_sidecar.py`: **8/8 OK** (Linux & Windows NTFS, including self/multi-part/symlink `--out` overwrite protection and 64 MiB default extent planning)
   - `python3 -m unittest serve/tests/test_config.py serve/tests/test_config_schema.py serve/tests/test_config_edit.py`: **93 tests OK (1 skipped)**
 
 ## Not in this PR
@@ -89,7 +90,7 @@ Every commit builds cleanly; all host C++ tests, Windows MSVC `/W4 /WX` checks, 
 
 ## Checklist
 
-- [x] Commits are `area: what it does`, and each one builds. The branch is cleanly rebased onto `origin/main` (`8a25f34561`) as 6 logical commits, so the diff shows only this change.
+- [x] Commits are `area: what it does`, and each one builds. The branch is cleanly rebased onto `origin/main` (`a6767556a3`) as 10 logical commits, so the diff shows only this change.
 - [x] New flags (`--ple-path`, `--expert-spill-path`) are strictly opt-in storage path overrides with zero behavior or performance change when unset; JSWQ auto-calibrates without tuning knobs.
 - [x] Shared code stays model-agnostic, and other models keep their output and speed.
 - [x] Docs updated where the change alters behaviour (`docs/configuration/index.md` and `docs/configuration/basalt_config.schema.json`).

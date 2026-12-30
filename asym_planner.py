@@ -464,7 +464,7 @@ def get_system_ram_bytes() -> int | None:
 def plan_strided_extents(
     section_bytes: int,
     coverage_fraction: float,
-    extent_bytes: int = 4 * MIB,
+    extent_bytes: int = 64 * MIB,
     *,
     phase_index: int = 0,
     num_phases: int = 1,
@@ -676,7 +676,7 @@ def extract_expert_sidecar(
     out_path: Path,
     coverage_fraction: float,
     *,
-    extent_bytes: int = 4 * MIB,
+    extent_bytes: int = 64 * MIB,
     phase_index: int = 0,
     num_phases: int = 1,
     dry_run: bool = True,
@@ -1125,8 +1125,8 @@ def build_placement_plan(
 
     if prefetch_mode == "off":
         warnings.append(
-            "Prefetch mode 'off' requested: Basalt's compute-budgeted PrefetchBudgetTracker automatically sets "
-            "k_budget = 0 whenever storage bandwidth cannot hide a slab behind the layer compute shadow (zero regression)."
+            "Prefetch mode 'off' requested: speculative router prefetching is not active in PR #4531; "
+            "JSWQ only accelerates demand and prompt-ring reads across configured drives."
         )
 
     config_v2: dict[str, Any] = {
@@ -1401,7 +1401,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--ple-out", default=None, help="Output path for BASALTPL sidecar")
     p_ext.add_argument("--spill-out", default=None, help="Output path for BASALTXS sidecar")
     p_ext.add_argument("--split-ratio", type=float, default=0.35, help="Fraction of experts section to mirror (default: 0.35)")
-    p_ext.add_argument("--extent-mib", type=int, default=4, help="Extent stride granularity in MiB (default: 4)")
+    p_ext.add_argument("--extent-mib", type=int, default=64, help="Extent stride granularity in MiB (default: 64)")
     p_ext.add_argument("--phase-index", type=int, default=0, help="Staggered phase index in [0, num-phases) for multi-NVMe partial sidecars")
     p_ext.add_argument("--num-phases", type=int, default=1, help="Total secondary sidecar count for staggered multi-NVMe coverage")
     p_ext.add_argument("--reserve-free-gb", type=float, default=15.0, help="Free-space headroom to preserve (GiB)")

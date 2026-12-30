@@ -1,0 +1,164 @@
+From 2aee51ef9620f0915dca8f4089ff7a6aa3926907 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:14:33 -0600
+Subject: [PATCH 09/10] platform: batch per-drive inbox pushes and wakes in
+ MultiDirectFile::submit_batch
+
+---
+ src/platform/multi_direct_file.cpp        | 56 +++++++++++++++++-
+ tests/platform/multi_direct_file_test.cpp | 71 +++++++++++++++++++++++
+ 2 files changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/src/platform/multi_direct_file.cpp b/src/platform/multi_direct_file.cpp
+index 9abf3fb77..d9b4b2600 100644
+--- a/src/platform/multi_direct_file.cpp
++++ b/src/platform/multi_direct_file.cpp
+@@ -460,10 +460,60 @@ size_t MultiDirectFile::submit_batch(const ReadRequest* reqs, size_t count, std:
+         err = "MultiDirectFile: unaligned request";
+         return 0;
+     }
++    const size_t nd = impl_->drives.size();
++    std::vector<ReadRequest> per_drive[kMaxDrives];
+     size_t accepted = 0;
+-    for (size_t i = 0; i < count; ++i) {
+-        if (!submit(reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag, err)) break;
+-        ++accepted;
++    const double now = now_us();
++    {
++        std::lock_guard<std::mutex> lk(impl_->mu);
++        for (size_t i = 0; i < count; ++i) {
++            const ReadRequest& r = reqs[i];
++            if (r.buffer == nullptr || r.length == 0 || (r.offset % kAlign) != 0 || (r.length % kAlign) != 0 ||
++                (reinterpret_cast<uintptr_t>(r.buffer) % kAlign) != 0) {
++                err = "MultiDirectFile: unaligned request";
++                break;
++            }
++            int candidates[kMaxDrives];
++            uint64_t local_offs[kMaxDrives];
++            size_t n_cand = 0;
++            for (size_t d = 0; d < nd; ++d) {
++                uint64_t loff = 0;
++                if (impl_->drives[d]->resolve(r.offset, r.length, loff)) {
++                    candidates[n_cand] = (int) d;
++                    local_offs[d] = loff;
++                    ++n_cand;
++                }
++            }
++            if (n_cand == 0) {
++                err = "MultiDirectFile: logical range has no covering drive";
++                break;
++            }
++            const int chosen = impl_->sched.select(candidates, n_cand, r.length);
++            if (chosen < 0) {
++                err = "MultiDirectFile: no candidate drive available";
++                break;
++            }
++            uint64_t internal_id = impl_->next_id++;
++            if (internal_id == 0 || internal_id == DirectFile::WAKE_TAG) internal_id = impl_->next_id++;
++            impl_->inflight.emplace(internal_id, Impl::InflightMeta{r.tag, r.length, chosen});
++            impl_->sched.on_submit(chosen, r.length, now);
++            per_drive[(size_t) chosen].push_back(ReadRequest{local_offs[(size_t) chosen], r.buffer, r.length, internal_id});
++            ++accepted;
++        }
++    }
++    for (size_t d = 0; d < nd; ++d) {
++        if (per_drive[d].empty()) continue;
++        Impl::Drive& drv = *impl_->drives[d];
++        bool need_wake = false;
++        {
++            std::lock_guard<std::mutex> ilk(drv.inbox_mu);
++            drv.inbox.insert(drv.inbox.end(), per_drive[d].begin(), per_drive[d].end());
++            if (!drv.wake_pending) {
++                drv.wake_pending = true;
++                need_wake = true;
++            }
++        }
++        if (need_wake) drv.file.wake();
+     }
+     return accepted;
+ }
+diff --git a/tests/platform/multi_direct_file_test.cpp b/tests/platform/multi_direct_file_test.cpp
+index 118911f94..b4b2dd8d4 100644
+--- a/tests/platform/multi_direct_file_test.cpp
++++ b/tests/platform/multi_direct_file_test.cpp
+@@ -419,6 +419,77 @@ void test_single_and_multi_file_parity() {
+         CHECK(woke == 0);
+     }
+ 
++    // 3c. submit_batch dispatches across drives in one batch and accepts only the valid prefix before an invalid entry.
++    {
++        DriveSpec d0;
++        d0.path = p_primary;
++        d0.workers = 2;
++        d0.full_coverage = true;
++
++        DriveSpec d1;
++        d1.path = p_mirror;
++        d1.workers = 2;
++        d1.full_coverage = true;
++
++        MultiDirectFile pool;
++        std::string err;
++        CHECK(pool.open({d0, d1}, err));
++        uint8_t* bufs = static_cast<uint8_t*>(DirectFile::alloc_aligned(kTotal));
++        CHECK(bufs != nullptr);
++        std::memset(bufs, 0xA5, kTotal);
++
++        using basalt::platform::ReadRequest;
++        std::vector<ReadRequest> reqs(kChunks);
++        for (size_t ch = 0; ch < kChunks; ++ch) {
++            reqs[ch] = ReadRequest{(uint64_t) ch * kChunk, bufs + ch * kChunk, kChunk, 1000 + ch};
++        }
++        CHECK(pool.submit_batch(reqs.data(), reqs.size(), err) == kChunks);
++        size_t got = 0;
++        std::vector<Completion> done(kChunks);
++        while (got < kChunks) {
++            const int n = pool.wait(done.data(), (int) done.size(), 5000);
++            CHECK(n > 0);
++            if (n <= 0) break;
++            for (int i = 0; i < n; ++i) {
++                CHECK(done[(size_t) i].ok && done[(size_t) i].bytes == kChunk);
++                const size_t ch = (size_t) (done[(size_t) i].tag - 1000);
++                CHECK(ch < kChunks);
++                if (ch < kChunks) CHECK(std::memcmp(bufs + ch * kChunk, data.data() + ch * kChunk, kChunk) == 0);
++            }
++            got += (size_t) n;
++        }
++        const auto st = pool.drive_stats();
++        CHECK(st.size() == 2 && st[0].reads > 0 && st[1].reads > 0 && st[0].reads + st[1].reads == kChunks);
++
++        // Partial prefix: 3 valid entries, then an unaligned entry, then a valid tail that must not be submitted.
++        std::memset(bufs, 0x3C, kTotal);
++        ReadRequest partial[5] = {
++            {0, bufs, kChunk, 2000},
++            {kChunk, bufs + kChunk, kChunk, 2001},
++            {2 * kChunk, bufs + 2 * kChunk, kChunk, 2002},
++            {123, bufs + 3 * kChunk, kChunk, 2003},
++            {4 * kChunk, bufs + 4 * kChunk, kChunk, 2004},
++        };
++        err.clear();
++        CHECK(pool.submit_batch(partial, 5, err) == 3 && !err.empty());
++        size_t pgot = 0;
++        while (pgot < 3) {
++            const int n = pool.wait(done.data(), 5, 5000);
++            CHECK(n > 0);
++            if (n <= 0) break;
++            for (int i = 0; i < n; ++i) {
++                CHECK(done[(size_t) i].ok && done[(size_t) i].bytes == kChunk);
++                const size_t ch = (size_t) (done[(size_t) i].tag - 2000);
++                CHECK(ch < 3);
++                if (ch < 3) CHECK(std::memcmp(bufs + ch * kChunk, data.data() + ch * kChunk, kChunk) == 0);
++            }
++            pgot += (size_t) n;
++        }
++        CHECK(pool.wait(done.data(), 1, 20) == 0);
++        DirectFile::free_aligned(bufs);
++        pool.close();
++    }
++
+     // 4. Error paths: missing file, unaligned extent, unsorted extents, out-of-bounds extent
+     {
+         MultiDirectFile bad;
+-- 
+2.53.0
+
