@@ -1,0 +1,74 @@
+From 2f05da0b729487699534487b1c5c5e845853bc2a Mon Sep 17 00:00:00 2001
+From: jemo19 <31969050+jemo19@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:03:55 -0700
+Subject: [PATCH 5/6] tools: interleave spill phases before rounding to cover
+ uneven sections
+
+---
+ tools/sidecar.py      | 13 ++++++++++---
+ tools/test_sidecar.py | 18 ++++++++++++++++++
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/tools/sidecar.py b/tools/sidecar.py
+index aa71978..5b499a3 100644
+--- a/tools/sidecar.py
++++ b/tools/sidecar.py
+@@ -116,7 +116,13 @@ def plan_extents(
+     total_blocks = aligned_total // ext_sz
+     if total_blocks == 0:
+         target = _align_down(int(aligned_total * ratio))
+-        return [(0, target)] if target >= ALIGN else []
++        if target < ALIGN:
++            return []
++        start = _align_down(phase_index * aligned_total // num_phases)
++        end = start + target
++        if end <= aligned_total:
++            return [(start, target)]
++        return [(0, end - aligned_total), (start, aligned_total - start)]
+ 
+     want = max(1, min(total_blocks, int(round(total_blocks * ratio))))
+     while want > MAX_EXTENTS:
+@@ -124,8 +130,9 @@ def plan_extents(
+         total_blocks = max(1, aligned_total // ext_sz)
+         want = max(1, min(total_blocks, int(round(total_blocks * ratio))))
+ 
+-    shift = (phase_index * total_blocks) // (want * num_phases) if num_phases > 1 else 0
+-    chosen = sorted({((k * total_blocks) // want + shift) % total_blocks for k in range(want)})
++    # Interleave the phases before rounding. Rounding a phase shift separately can put two
++    # drives on exactly the same blocks when the section does not divide evenly.
++    chosen = ((k * num_phases + phase_index) * total_blocks // (want * num_phases) for k in range(want))
+ 
+     extents: list[tuple[int, int]] = []
+     for idx in chosen:
+diff --git a/tools/test_sidecar.py b/tools/test_sidecar.py
+index 2065f90..2367a23 100644
+--- a/tools/test_sidecar.py
++++ b/tools/test_sidecar.py
+@@ -76,6 +76,24 @@ class SidecarTest(unittest.TestCase):
+         self.assertEqual(len(s0 & s2), 0)
+         self.assertEqual(len(s0 | s1 | s2), 12)
+ 
++    def test_uneven_phases_maximize_distinct_blocks(self) -> None:
++        # Rounding 11 / 3 to four blocks per drive makes one duplicate unavoidable, not a whole phase.
++        for blocks, extent, count in ((11, 4096, 4), (10, 4096, 3), (11, 16 * 4096, 3)):
++            with self.subTest(blocks=blocks, extent=extent):
++                phases = []
++                for phase in range(3):
++                    plan = S.plan_extents(blocks * 4096, 1 / 3, extent, phase, 3)
++                    pages = [p for off, size in plan for p in range(off, off + size, 4096)]
++                    self.assertEqual(pages, sorted(set(pages)))
++                    self.assertEqual(len(pages), count)
++                    self.assertTrue(all(0 <= p < blocks * 4096 for p in pages))
++                    phases.extend(pages)
++                self.assertEqual(len(set(phases)), min(blocks, count * 3))
++
++    def test_small_section_wraps_the_last_phase_without_crossing_the_end(self) -> None:
++        plan = S.plan_extents(11 * 4096 + 17, 0.6, 16 * 4096, 2, 3)
++        self.assertEqual(plan, [(0, 2 * 4096), (7 * 4096, 4 * 4096)])
++
+     def test_cli_inspect_ple_spill_verify(self) -> None:
+         pack = self.tmp / "cli.basalt"
+         _make_pack(pack, experts_bytes=16 * 4096)
+-- 
+2.53.0
+

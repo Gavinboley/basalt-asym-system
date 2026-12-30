@@ -1,0 +1,129 @@
+From 70050de0f4adcfadb850276e2f2c6ecfe7c27a76 Mon Sep 17 00:00:00 2001
+From: Gavin Boley <gavinboley@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:17:33 -0600
+Subject: [PATCH 6/6] tools/sidecar.py: refuse --out overwriting a source pack
+ part
+
+Validate --out (and its staging .part path) against all files in m.parts
+via os.path.samefile before writing in write_ple and write_spill, so
+pointing --out at the source pack, another part of a multi-part pack,
+a relative alias, or a symlink fails with exit code 2 without modifying
+the pack. Add regression tests in tools/test_sidecar.py.
+---
+ tools/sidecar.py      | 14 ++++++++++--
+ tools/test_sidecar.py | 53 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/tools/sidecar.py b/tools/sidecar.py
+index 5b499a3..cf875b2 100644
+--- a/tools/sidecar.py
++++ b/tools/sidecar.py
+@@ -51,6 +51,16 @@ def _sync(f) -> None:
+     os.fsync(f.fileno())
+ 
+ 
++def _output_path(m: M.ModelFile, out_path: str) -> Path:
++    """The sidecar's path, never one of the pack's own files: the finished sidecar replaces whatever is there."""
++    out = Path(out_path)
++    tmp = out.with_suffix(out.suffix + ".part")
++    for cand in (out, tmp):
++        if cand.exists() and any(os.path.samefile(cand, part) for part in m.parts):
++            raise ValueError(f"{out_path}: --out is part of the source pack")
++    return out
++
++
+ @dataclass(frozen=True)
+ class PleSpec:
+     source: str
+@@ -153,7 +163,7 @@ def write_ple(pack: str, out_path: str) -> tuple[int, bytes]:
+     ple = find_ple(m)
+     if ple is None or ple.size == 0 or ple.n_rows == 0 or ple.row_bytes == 0:
+         raise ValueError(f"{pack}: no PLE or Engram table found")
+-    out = Path(out_path)
++    out = _output_path(m, out_path)
+     out.parent.mkdir(parents=True, exist_ok=True)
+     tmp = out.with_suffix(out.suffix + ".part")
+     padded = _align_up(ple.size)
+@@ -212,7 +222,7 @@ def write_spill(
+         cur += length
+     head += b"\0" * (data_off - len(head))
+ 
+-    out = Path(out_path)
++    out = _output_path(m, out_path)
+     out.parent.mkdir(parents=True, exist_ok=True)
+     tmp = out.with_suffix(out.suffix + ".part")
+     try:
+diff --git a/tools/test_sidecar.py b/tools/test_sidecar.py
+index 2367a23..134fd14 100644
+--- a/tools/test_sidecar.py
++++ b/tools/test_sidecar.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import sys
+ import tempfile
+ import unittest
+@@ -106,6 +107,58 @@ class SidecarTest(unittest.TestCase):
+         self.assertEqual(S.main(["spill", str(pack), "--out", str(sp1), "--ratio", "0.5", "--extent-mib", "1", "--phase", "1/2"]), 0)
+         self.assertEqual(S.main(["verify", str(pack), "--ple", str(ple_out), "--spill", str(sp0), "--spill", str(sp1)]), 0)
+ 
++    def test_refuses_overwriting_source_pack_or_parts(self) -> None:
++        pack = self.tmp / "m.basalt"
++        _make_pack(pack)
++        orig = pack.read_bytes()
++
++        sub = self.tmp / "sub"
++        sub.mkdir()
++        rel_same = sub / ".." / "m.basalt"
++        bad_targets = [pack, rel_same]
++
++        link = self.tmp / "link.basalt"
++        try:
++            os.symlink(pack, link)
++        except (OSError, NotImplementedError):
++            pass
++        else:
++            bad_targets.append(link)
++
++        for target in bad_targets:
++            with self.subTest(target=str(target)):
++                with self.assertRaises(ValueError):
++                    S.write_ple(str(pack), str(target))
++                with self.assertRaises(ValueError):
++                    S.write_spill(str(pack), str(target))
++                self.assertEqual(S.main(["ple", str(pack), "--out", str(target)]), 2)
++                self.assertEqual(S.main(["spill", str(pack), "--out", str(target)]), 2)
++                self.assertEqual(pack.read_bytes(), orig)
++
++        # Multi-part pack: refuse overwriting any part (part 1 or later parts)
++        parts_dir = self.tmp / "parts"
++        parts_dir.mkdir()
++        parts = M.resplit(str(pack), str(parts_dir), limit=4 << 20)
++        self.assertGreater(len(parts), 1)
++        part_bytes = {p: Path(p).read_bytes() for p in parts}
++        for part in parts:
++            with self.subTest(part=os.path.basename(part)):
++                with self.assertRaises(ValueError):
++                    S.write_ple(parts[0], part)
++                with self.assertRaises(ValueError):
++                    S.write_spill(parts[0], part)
++                self.assertEqual(Path(part).read_bytes(), part_bytes[part])
++
++        # Replacing an existing older sidecar still works
++        ple_out = self.tmp / "m.basaltpl"
++        sp_out = self.tmp / "m.basaltxs"
++        ple_out.write_bytes(b"stale ple")
++        sp_out.write_bytes(b"stale spill")
++        S.write_ple(str(pack), str(ple_out))
++        S.verify_ple(str(pack), str(ple_out))
++        S.write_spill(str(pack), str(sp_out), ratio=0.5, extent_bytes=4096)
++        S.verify_spill(str(pack), str(sp_out))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.53.0
+

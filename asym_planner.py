@@ -489,7 +489,13 @@ def plan_strided_extents(
     total_blocks = aligned_total // ext_sz
     if total_blocks == 0:
         target = _align_down(int(aligned_total * frac), SIDECAR_ALIGN)
-        return [(0, target)] if target >= SIDECAR_ALIGN else []
+        if target < SIDECAR_ALIGN:
+            return []
+        start = _align_down(phase_index * aligned_total // num_phases, SIDECAR_ALIGN)
+        end = start + target
+        if end <= aligned_total:
+            return [(start, target)]
+        return [(0, end - aligned_total), (start, aligned_total - start)]
 
     want_blocks = max(1, min(total_blocks, int(round(total_blocks * frac))))
     # Coalesce block size if resulting extent count would exceed MAX_SIDECAR_EXTENTS
@@ -498,14 +504,9 @@ def plan_strided_extents(
         total_blocks = max(1, aligned_total // ext_sz)
         want_blocks = max(1, min(total_blocks, int(round(total_blocks * frac))))
 
-    # Evenly distribute `want_blocks` across `total_blocks` (Bresenham stride) with
-    # optional phase staggering across multi-NVMe secondary sidecars, then merge adjacent blocks.
-    phase_shift = (phase_index * total_blocks) // (want_blocks * num_phases) if num_phases > 1 else 0
-    chosen_set: set[int] = set()
-    for k in range(want_blocks):
-        idx = ((k * total_blocks) // want_blocks + phase_shift) % total_blocks
-        chosen_set.add(idx)
-    chosen = sorted(chosen_set)
+    # Interleave the phases before rounding. Rounding a phase shift separately can put two
+    # drives on exactly the same blocks when the section does not divide evenly.
+    chosen = ((k * num_phases + phase_index) * total_blocks // (want_blocks * num_phases) for k in range(want_blocks))
 
     extents: list[tuple[int, int]] = []
     for idx in chosen:
@@ -552,6 +553,24 @@ def _check_existing_ple_sidecar(out_path: Path, ple: PleInfo) -> tuple[bool, str
     return True, "ok"
 
 
+def _pack_part_paths(pack: PackInspection) -> list[Path]:
+    first = Path(pack.path)
+    if pack.parts <= 1:
+        return [first]
+    return [_part_path(first, i) for i in range(pack.parts)]
+
+
+def _validate_output_path(pack: PackInspection, out_path: Path) -> Path:
+    """Resolve sidecar output path and refuse overwriting any file belonging to the source pack."""
+    resolved = out_path.resolve()
+    parts = _pack_part_paths(pack)
+    tmp = resolved.with_suffix(resolved.suffix + ".part")
+    for cand in (out_path, resolved, tmp):
+        if cand.exists() and any(os.path.samefile(cand, p) for p in parts if p.exists()):
+            raise ValueError(f"{out_path}: output path is part of the source pack")
+    return resolved
+
+
 def extract_ple_sidecar(
     pack: PackInspection,
     out_path: Path,
@@ -566,7 +585,7 @@ def extract_ple_sidecar(
     padded_payload = _align_up(ple.size, SIDECAR_ALIGN)
     required_bytes = SIDECAR_ALIGN + padded_payload
 
-    out_path = out_path.resolve()
+    out_path = _validate_output_path(pack, out_path)
     usage = shutil.disk_usage(out_path.parent)
     existing_size = out_path.stat().st_size if out_path.is_file() else 0
     if resume and out_path.is_file():
@@ -682,7 +701,7 @@ def extract_expert_sidecar(
     payload_bytes = sum(length for _, length in extents)
     required_bytes = data_offset + payload_bytes
 
-    out_path = out_path.resolve()
+    out_path = _validate_output_path(pack, out_path)
     if resume and out_path.is_file():
         v = verify_expert_sidecar(pack, out_path, check_bytes=True)
         if v["ok"]:

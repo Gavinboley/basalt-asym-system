@@ -361,6 +361,48 @@ class TestBasaltAsymPlanner(unittest.TestCase):
         total_sec_share = sum(sp["minimax_share_pct"] for sp in plan["spill_plans"])
         self.assertAlmostEqual(total_sec_share, 100.0 * (14.2 + 6.5 + 3.5) / (14.2 + 14.2 + 6.5 + 3.5), delta=0.2)
 
+    def test_uneven_phases_and_refuse_pack_self_overwrite(self) -> None:
+        # Uneven phase planner must maximize distinct blocks instead of collapsing phases.
+        for blocks, extent, count in ((11, 4096, 4), (10, 4096, 3), (11, 16 * 4096, 3)):
+            with self.subTest(blocks=blocks, extent=extent):
+                phases = []
+                for phase in range(3):
+                    plan = ap.plan_strided_extents(blocks * 4096, 1.0 / 3.0, extent_bytes=extent, phase_index=phase, num_phases=3)
+                    pages = [p for off, size in plan for p in range(off, off + size, 4096)]
+                    self.assertEqual(pages, sorted(set(pages)))
+                    self.assertEqual(len(pages), count)
+                    self.assertTrue(all(0 <= p < blocks * 4096 for p in pages))
+                    phases.extend(pages)
+                self.assertEqual(len(set(phases)), min(blocks, count * 3))
+
+        # Small section wraps cleanly without crossing end
+        self.assertEqual(
+            ap.plan_strided_extents(11 * 4096 + 17, 0.6, extent_bytes=16 * 4096, phase_index=2, num_phases=3),
+            [(0, 2 * 4096), (7 * 4096, 4 * 4096)],
+        )
+
+        # Refuse overwriting the source pack directly, via relative traversal, or via symlink
+        pack_path = self.tmp / "guard.basalt"
+        _build_synthetic_pack(pack_path, arch="hy4flash", experts_bytes=8 * 4096, ple_mode="engram")
+        orig = pack_path.read_bytes()
+        pack = ap.inspect_basalt_pack(pack_path)
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        bad_targets = [pack_path, sub / ".." / "guard.basalt"]
+        link = self.tmp / "guard_link.basalt"
+        try:
+            os.symlink(pack_path, link)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            bad_targets.append(link)
+        for target in bad_targets:
+            with self.assertRaises(ValueError):
+                ap.extract_ple_sidecar(pack, target, dry_run=False, reserve_free_bytes=0)
+            with self.assertRaises(ValueError):
+                ap.extract_expert_sidecar(pack, target, 0.5, extent_bytes=4096, dry_run=False, reserve_free_bytes=0)
+            self.assertEqual(pack_path.read_bytes(), orig)
+
     def test_optional_real_basalt_pack_header_sanity(self) -> None:
         real_pack = os.environ.get("BASALT_TEST_PACK")
         if not real_pack or not Path(real_pack).is_file():
